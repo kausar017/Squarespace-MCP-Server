@@ -1512,7 +1512,9 @@ export class SquarespacePagesService {
     pageId: string;
     url: string;
     desktop: ResponsivePageInspection;
+    tablet: ResponsivePageInspection;
     mobile: ResponsivePageInspection;
+    tabletViewport: { width: number; height: number };
     mobileViewport: { width: number; height: number };
   }> {
     const pageRecord = await this.getPageDetails(websiteId, pageId);
@@ -1536,10 +1538,15 @@ export class SquarespacePagesService {
     const page = await this.browser.getCurrentPage();
     const frame = await this.waitForPageFrame(page, targetUrl);
     const originalViewport = page.viewportSize() ?? { width: 1280, height: 720 };
+    const tabletViewport = { width: 768, height: 1024 };
     const mobileViewport = { width: 390, height: 844 };
     const desktop = await this.inspectResponsiveFrame(frame);
+    let tablet: ResponsivePageInspection;
     let mobile: ResponsivePageInspection;
     try {
+      await page.setViewportSize(tabletViewport);
+      await waitForExecutionDelay(100);
+      tablet = await this.inspectResponsiveFrame(frame);
       await page.setViewportSize(mobileViewport);
       await waitForExecutionDelay(100);
       mobile = await this.inspectResponsiveFrame(frame);
@@ -1552,7 +1559,9 @@ export class SquarespacePagesService {
       pageId,
       url: targetUrl.toString(),
       desktop,
+      tablet,
       mobile,
+      tabletViewport,
       mobileViewport,
     };
   }

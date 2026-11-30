@@ -26,9 +26,12 @@ interface NativeOwnershipAddon {
 let cachedAddon: NativeOwnershipAddon | undefined;
 
 export function resolveNativeAddonPath(cwd = process.cwd()): string | undefined {
+  const moduleDir = resolve(import.meta.url.replace(/^file:\/\//, "")).replace(/[/\\][^/\\]+$/, "");
   const candidates = [
     resolve(cwd, "build", "Release", "instance_ownership.node"),
     resolve(cwd, "build", "Debug", "instance_ownership.node"),
+    resolve(moduleDir, "..", "..", "build", "Release", "instance_ownership.node"),
+    resolve(moduleDir, "..", "..", "build", "Debug", "instance_ownership.node"),
   ];
   return candidates.find((candidate) => existsSync(candidate));
 }

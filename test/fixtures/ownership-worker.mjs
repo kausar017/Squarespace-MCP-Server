@@ -82,37 +82,47 @@ rl.on("line", async (line) => {
         simulateRuntimeShutdownFailure: !!msg.simulateRuntimeShutdownFailure,
         simulateGatewayShutdownFailure: !!msg.simulateGatewayShutdownFailure,
         browserRuntimeFactory: (opts) => {
-          fakeRuntimeConstructed = true;
-          return {
-            browserService: { close: async () => {} },
-            profileDirectory: opts.profileDirectory,
-            isShutDown: false,
-            constructedAt: new Date(),
-            initialize: async () => {
-              if (msg.createStaleMarkerFirst) {
-                // marker already exists
-              }
-              await BrowserProfileOwnership.writeMarker(opts.profileDirectory);
-            },
-            shutdown: async () => {
-              if (msg.simulateRuntimeShutdownFailure) {
-                throw new Error("Simulated browser runtime shutdown failure.");
-              }
-            },
-          };
+           fakeRuntimeConstructed = true;
+           const runtimeOptions = {
+             simulateShutdownFailure: !!msg.simulateRuntimeShutdownFailure,
+           };
+           const runtime = {
+             browserService: { close: async () => {} },
+             profileDirectory: opts.profileDirectory,
+             isShutDown: false,
+             constructedAt: new Date(),
+             options: runtimeOptions,
+             initialize: async () => {
+               if (msg.createStaleMarkerFirst) {
+                 // marker already exists
+               }
+               await BrowserProfileOwnership.writeMarker(opts.profileDirectory);
+             },
+             shutdown: async () => {
+               if (runtime.options.simulateShutdownFailure) {
+                 throw new Error("Simulated browser runtime shutdown failure.");
+               }
+               runtime.isShutDown = true;
+             },
+           };
+           return runtime;
         },
-        gatewayFactory: (opts) => {
-          return {
-            isRunning: false,
-            isStopped: false,
-            start: async () => {},
-            stop: async () => {
-              if (msg.simulateGatewayShutdownFailure) {
-                throw new Error("Simulated gateway shutdown failure.");
-              }
-            },
-          };
-        },
+         gatewayFactory: (opts) => {
+           const gatewayOpts = { simulateShutdownFailure: !!msg.simulateGatewayShutdownFailure };
+           let isStopped = false;
+           return {
+             isRunning: false,
+             get isStopped() { return isStopped; },
+             options: gatewayOpts,
+             start: async () => {},
+             stop: async () => {
+               if (gatewayOpts.simulateShutdownFailure) {
+                 throw new Error("Simulated gateway shutdown failure.");
+               }
+               isStopped = true;
+             },
+           };
+         },
       });
 
       try {

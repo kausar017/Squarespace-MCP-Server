@@ -250,7 +250,7 @@ export class WebsiteReconnaissanceService {
       const result = await this.deps.pages.inspectMobileResponsive(websiteId, pageId);
       return {
         desktop: { horizontalOverflow: result.desktop.horizontalOverflow },
-        tablet: null,
+        tablet: { horizontalOverflow: result.tablet.horizontalOverflow },
         mobile: { horizontalOverflow: result.mobile.horizontalOverflow },
         inspected: true,
         error: null,
