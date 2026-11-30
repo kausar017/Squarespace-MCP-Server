@@ -1044,6 +1044,13 @@ function stageForAction(action: WorkflowAction): WorkflowStage {
     case "manage_navigation":
     case "set_site_design":
     case "configure_custom_code":
+    case "create_section":
+    case "edit_text":
+    case "edit_button":
+    case "style_section":
+    case "add_block":
+    case "delete_block":
+    case "move_block":
       return "construction";
     case "publish_site":
       return "publishing";

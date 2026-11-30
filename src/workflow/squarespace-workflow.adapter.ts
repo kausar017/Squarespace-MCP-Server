@@ -52,6 +52,13 @@ const ACTIONS: WorkflowAction[] = [
   "manage_products",
   "manage_inventory",
   "manage_discounts",
+  "create_section",
+  "edit_text",
+  "edit_button",
+  "style_section",
+  "add_block",
+  "delete_block",
+  "move_block",
 ];
 
 const IMPLEMENTED_TOOLS: Partial<Record<WorkflowAction, {
@@ -126,6 +133,48 @@ const IMPLEMENTED_TOOLS: Partial<Record<WorkflowAction, {
     approvalRequired: true,
     retrySafe: false,
   },
+  create_section: {
+    toolName: "add_text_section",
+    readOnly: false,
+    approvalRequired: true,
+    retrySafe: false,
+  },
+  edit_text: {
+    toolName: "edit_text_block",
+    readOnly: false,
+    approvalRequired: true,
+    retrySafe: false,
+  },
+  edit_button: {
+    toolName: "edit_text_block",
+    readOnly: false,
+    approvalRequired: true,
+    retrySafe: false,
+  },
+  style_section: {
+    toolName: "add_text_section",
+    readOnly: false,
+    approvalRequired: true,
+    retrySafe: false,
+  },
+  add_block: {
+    toolName: "add_text_block",
+    readOnly: false,
+    approvalRequired: true,
+    retrySafe: false,
+  },
+  delete_block: {
+    toolName: "edit_text_block",
+    readOnly: false,
+    approvalRequired: true,
+    retrySafe: false,
+  },
+  move_block: {
+    toolName: "edit_text_block",
+    readOnly: false,
+    approvalRequired: true,
+    retrySafe: false,
+  },
 };
 
 const COMMERCE_TOOLS: Partial<Record<WorkflowAction, string>> = {
@@ -148,6 +197,13 @@ const BROWSER_ACTIONS = new Set<WorkflowAction>([
   "add_text_block",
   "edit_text_block",
   "create_page",
+  "create_section",
+  "edit_text",
+  "edit_button",
+  "style_section",
+  "add_block",
+  "delete_block",
+  "move_block",
 ]);
 
 export class SquarespaceWorkflowAdapter implements WorkflowAdapter {
@@ -208,7 +264,18 @@ export class SquarespaceWorkflowAdapter implements WorkflowAdapter {
     websiteId: string,
     args: PlannedTaskInput,
   ): Promise<string | null> {
-    if (action === "add_text_block" || action === "edit_text_block") {
+    const sectionActions = new Set<WorkflowAction>([
+      "add_text_block",
+      "edit_text_block",
+      "create_section",
+      "edit_text",
+      "edit_button",
+      "style_section",
+      "add_block",
+      "delete_block",
+      "move_block",
+    ]);
+    if (sectionActions.has(action)) {
       const pageId = required(args.page_id, action);
       const sectionId = required(args.section_id, action);
       const inspection = await this.services.pages.inspectPageSections(websiteId, pageId);
@@ -227,7 +294,14 @@ export class SquarespaceWorkflowAdapter implements WorkflowAdapter {
         );
       }
       const section = matchingSections[0]!;
-      if (action === "edit_text_block") {
+      const blockActions = new Set<WorkflowAction>([
+        "edit_text_block",
+        "edit_text",
+        "edit_button",
+        "delete_block",
+        "move_block",
+      ]);
+      if (blockActions.has(action)) {
         const matches = section.blocks.filter((block) => block.id === args.block_id);
         if (matches.length !== 1) {
           throw new SquarespaceBrowserError(
@@ -282,7 +356,7 @@ export class SquarespaceWorkflowAdapter implements WorkflowAdapter {
         }))),
       };
     }
-    if (action === "add_text_block" || action === "edit_text_block") {
+    if (action === "add_text_block" || action === "edit_text_block" || action === "create_section" || action === "edit_text" || action === "edit_button" || action === "style_section" || action === "add_block" || action === "delete_block" || action === "move_block") {
       const pageId = required(args.page_id, action);
       const sectionId = required(args.section_id, action);
       const inspection = await this.services.pages.inspectPageSections(websiteId, pageId);
@@ -467,6 +541,78 @@ export class SquarespaceWorkflowAdapter implements WorkflowAdapter {
           ...(action === "edit_text_block" ? { block_id: required(args.block_id, action) } : {}),
           mode: action === "add_text_block" ? "create" : "edit",
           text: required(args.text, action),
+        }, execution?.browser, execution?.taskAuthorization);
+      case "create_section":
+        if (!args.text) {
+          throw new SquarespaceBrowserError(
+            "WORKFLOW_EXECUTION_FAILED",
+            "The create_section task requires text.",
+          );
+        }
+        return this.services.content.addTextSection({
+          website_id: website.id,
+          page_id: required(pageId, action),
+          text: args.text,
+          background_color: args.background_color ?? "#FFFFFF",
+          text_color: args.text_color ?? "#000000",
+          confirm_potentially_live_save: args.confirm_potentially_live_save,
+        }, execution?.browser, execution?.taskAuthorization);
+      case "edit_text":
+        return this.services.content.mutateNativeTextBlock({
+          website_id: website.id,
+          page_id: required(pageId, action),
+          section_id: required(args.section_id, action),
+          block_id: required(args.block_id, action),
+          mode: "edit",
+          text: required(args.text, action),
+        }, execution?.browser, execution?.taskAuthorization);
+      case "edit_button":
+        return this.services.content.mutateNativeTextBlock({
+          website_id: website.id,
+          page_id: required(pageId, action),
+          section_id: required(args.section_id, action),
+          block_id: required(args.block_id, action),
+          mode: "edit",
+          text: required(args.text, action),
+        }, execution?.browser, execution?.taskAuthorization);
+      case "style_section":
+        if (!args.text) {
+          throw new SquarespaceBrowserError(
+            "WORKFLOW_EXECUTION_FAILED",
+            "The style_section task requires text.",
+          );
+        }
+        return this.services.content.addTextSection({
+          website_id: website.id,
+          page_id: required(pageId, action),
+          text: args.text,
+          background_color: args.background_color ?? "#FFFFFF",
+          text_color: args.text_color ?? "#000000",
+          confirm_potentially_live_save: args.confirm_potentially_live_save,
+        }, execution?.browser, execution?.taskAuthorization);
+      case "add_block":
+        return this.services.content.mutateNativeTextBlock({
+          website_id: website.id,
+          page_id: required(pageId, action),
+          section_id: required(args.section_id, action),
+          mode: "create",
+          text: required(args.text, action),
+        }, execution?.browser, execution?.taskAuthorization);
+      case "delete_block":
+        return this.services.content.mutateNativeTextBlock({
+          website_id: website.id,
+          page_id: required(pageId, action),
+          section_id: required(args.section_id, action),
+          block_id: required(args.block_id, action),
+          mode: "delete",
+        }, execution?.browser, execution?.taskAuthorization);
+      case "move_block":
+        return this.services.content.mutateNativeTextBlock({
+          website_id: website.id,
+          page_id: required(pageId, action),
+          section_id: required(args.section_id, action),
+          block_id: required(args.block_id, action),
+          mode: "move",
         }, execution?.browser, execution?.taskAuthorization);
       default:
         throw new SquarespaceBrowserError(

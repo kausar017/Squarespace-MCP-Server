@@ -74,6 +74,13 @@ export const workflowActionSchema = z.enum([
   "manage_products",
   "manage_inventory",
   "manage_discounts",
+  "create_section",
+  "edit_text",
+  "edit_button",
+  "style_section",
+  "add_block",
+  "delete_block",
+  "move_block",
 ]);
 
 export const planWebsiteWorkflowInputSchema = z.object({
@@ -165,6 +172,50 @@ export const planWebsiteWorkflowInputSchema = z.object({
           message: "The verified add_text_section workflow supports only #000000.",
         });
       }
+    }
+    const needsSection = new Set<WorkflowAction>([
+      "create_section",
+      "edit_text",
+      "edit_button",
+      "style_section",
+      "add_block",
+      "delete_block",
+      "move_block",
+    ]);
+    if (needsSection.has(task.action) && !task.section_id) {
+      context.addIssue({
+        code: "custom",
+        path: ["section_id"],
+        message: `${task.action} requires an exact section_id returned by page inspection.`,
+      });
+    }
+    if ((task.action === "edit_text" || task.action === "edit_button") && !task.block_id) {
+      context.addIssue({
+        code: "custom",
+        path: ["block_id"],
+        message: `${task.action} requires an exact existing block ID.`,
+      });
+    }
+    if ((task.action === "edit_text" || task.action === "edit_button" || task.action === "add_block") && !task.text?.trim()) {
+      context.addIssue({
+        code: "custom",
+        path: ["text"],
+        message: `${task.action} requires non-empty text.`,
+      });
+    }
+    if (task.action === "delete_block" && !task.block_id) {
+      context.addIssue({
+        code: "custom",
+        path: ["block_id"],
+        message: "delete_block requires an exact existing block ID.",
+      });
+    }
+    if (task.action === "move_block" && (!task.block_id || !task.section_id)) {
+      context.addIssue({
+        code: "custom",
+        path: ["block_id", "section_id"],
+        message: "move_block requires an exact block_id and target section_id.",
+      });
     }
   })).min(1).max(100),
 }).strict();

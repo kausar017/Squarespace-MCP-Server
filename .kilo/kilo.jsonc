@@ -1,0 +1,15 @@
+
+{
+  "$schema": "https://app.kilo.ai/config.json",
+  "mcp": {
+    "squarespace-mcp-server": {
+      "type": "local",
+      "command": [
+        "node",
+        "C:/Users/KAUSAR MIA/Downloads/Squarespace-MCP-Server/dist/index.js"
+      ],
+      "enabled": true,
+      "timeout": 60000
+    }
+  }
+}

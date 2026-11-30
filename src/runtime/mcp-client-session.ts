@@ -1,6 +1,7 @@
 ﻿import { randomUUID } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { z } from "zod";
 import { MutationApprovalGuard } from "../approval/mutation-approval.js";
 import { McpHumanApprovalPrompt } from "../approval/mcp-human-approval.js";
 import { PageBackupService } from "../backups/page-backup.service.js";
@@ -14,6 +15,7 @@ import { SquarespacePagesService } from "../browser/squarespace-pages.service.js
 import { SquarespaceCommerceProvider } from "../commerce/squarespace-commerce.provider.js";
 import { SquarespaceCommerceService } from "../commerce/squarespace-commerce.service.js";
 import { SettingsExecutionService } from "../execution/settings-execution-service.js";
+import { EditPlanExecutionService } from "../execution/edit-plan-execution.service.js";
 import { SettingsChangePlanner } from "../planning/settings-change-planner.js";
 import { SquarespaceSettingsPlanningProvider } from "../planning/providers/squarespace-settings-planning-provider.js";
 import { registerCommerceTools } from "../tools/commerce-tools.js";
@@ -25,10 +27,18 @@ import { registerPagesTools } from "../tools/pages-tools.js";
 import { registerReconnaissanceTools } from "../tools/reconnaissance-tools.js";
 import { registerSettingsChangePlanningTools } from "../tools/settings-change-planning-tools.js";
 import { registerSettingsExecutionTools } from "../tools/settings-execution-tools.js";
+import { registerUnderstandingTools } from "../tools/understanding-tools.js";
 import { registerWorkflowTools } from "../tools/workflow-tools.js";
 import { SquarespaceWorkflowAdapter } from "../workflow/squarespace-workflow.adapter.js";
 import { WebsiteWorkflowService } from "../workflow/website-workflow.service.js";
+import { WebsiteReconnaissanceService } from "../reconnaissance/website-reconnaissance.service.js";
+import { WebsiteUnderstandingService } from "../understanding/website-understanding.service.js";
 import type { SharedBrowserRuntime } from "./shared-browser-runtime.js";
+import {
+  outputSchema,
+  runTool,
+} from "../tools/tool-helpers.js";
+import type { WorkflowAdapter } from "../workflow/workflow-types.js";
 
 export interface McpClientSessionOptions {
   sessionId?: string | undefined;
@@ -119,7 +129,30 @@ export class McpClientSession {
       this.mutationApproval,
     );
 
-    // Register all 9 production tool groups onto this session's McpServer
+    const adapters = new Map<string, WorkflowAdapter>([
+      [
+        "squarespace",
+        new SquarespaceWorkflowAdapter(
+          {
+            browserProvider,
+            pages,
+            design,
+            settings: navigationSeoSettings,
+            backups,
+            content,
+            commerce,
+          },
+          lock,
+        ),
+      ],
+    ]);
+
+const editPlanExecution = new EditPlanExecutionService(this.workflow, adapters);
+
+    // TODO: Register execute_edit_plan tool after fixing schema
+    // this.server.registerTool(...)
+
+    // Register all 10 production tool groups onto this session's McpServer
     registerPagesTools(this.server, pages, backups, lock);
     registerReconnaissanceTools(this.server, browser, pages, design, lock);
     registerDesignTools(this.server, design, lock);
@@ -130,6 +163,7 @@ export class McpClientSession {
     registerSettingsExecutionTools(this.server, settingsExecution, lock);
     registerWorkflowTools(this.server, this.workflow, lock);
     registerHeroTools(this.server);
+    registerUnderstandingTools(this.server, browser, pages, design, lock);
   }
 
   async close(): Promise<void> {
