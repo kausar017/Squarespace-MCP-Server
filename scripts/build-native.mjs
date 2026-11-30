@@ -87,10 +87,10 @@ export function buildNative() {
 
   const command = existsSync(nodeGypBin) ? nodeGypBin : "npx node-gyp";
 
-  console.log(`[native-build] Executing: ${command} rebuild --arch=x64 --nodedir=${headersDir}`);
+  console.log(`[native-build] Executing: ${command} rebuild --arch=x64 --dist-url=https://nodejs.org/dist`);
   const buildResult = spawnSync(
     command,
-    ["rebuild", "--arch=x64", `--nodedir=${headersDir}`],
+    ["rebuild", "--arch=x64", "--dist-url=https://nodejs.org/dist"],
     {
       shell: true,
       stdio: "inherit",

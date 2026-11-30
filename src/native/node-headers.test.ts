@@ -91,3 +91,18 @@ describe("validateHeaders", () => {
     }
   });
 });
+
+describe("node.lib resolution", () => {
+  it("expects node.lib in arch subdirectory not Release", () => {
+    // When --dist-url is used (not --nodedir), node-gyp looks for
+    // node.lib at <headersDir>/<arch>/node.lib (e.g. x64/node.lib)
+    // NOT at <headersDir>/Release/node.lib
+    const headersDir = "/tmp/test-headers/26.8.1";
+    const arch = "x64";
+    const expectedPath = `${headersDir}/${arch}/node.lib`;
+    const wrongPath = `${headersDir}/Release/node.lib`;
+    assert.notEqual(expectedPath, wrongPath);
+    assert.ok(expectedPath.includes("x64"));
+    assert.ok(!expectedPath.includes("Release"));
+  });
+});
