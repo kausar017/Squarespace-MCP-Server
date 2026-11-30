@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
-import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { dirname, resolve } from "node:path";
 import {
   InstanceOwnershipError,
   sanitizeIdentity,
@@ -26,7 +27,7 @@ interface NativeOwnershipAddon {
 let cachedAddon: NativeOwnershipAddon | undefined;
 
 export function resolveNativeAddonPath(cwd = process.cwd()): string | undefined {
-  const moduleDir = resolve(import.meta.url.replace(/^file:\/\//, "")).replace(/[/\\][^/\\]+$/, "");
+  const moduleDir = dirname(fileURLToPath(import.meta.url));
   const candidates = [
     resolve(cwd, "build", "Release", "instance_ownership.node"),
     resolve(cwd, "build", "Debug", "instance_ownership.node"),
