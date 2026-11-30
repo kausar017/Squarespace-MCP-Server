@@ -1,6 +1,9 @@
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { resolve, join } from "node:path";
 import { spawnSync } from "node:child_process";
+import os from "node:os";
+import envPaths from "env-paths";
+import { resolveHeadersDir, validateHeaders } from "./resolve-node-headers.mjs";
 
 const TARGET_PLATFORM = "win32";
 const TARGET_ARCH = "x64";
@@ -26,6 +29,49 @@ export function buildNative() {
     process.exit(1);
   }
 
+  // Resolve matching Node headers directory
+  const devDir = process.env.npm_config_devdir
+    ? process.env.npm_config_devdir.replace(/^~/, os.homedir())
+    : envPaths("node-gyp", { suffix: "" }).cache;
+  const headersDir = resolveHeadersDir(TARGET_NODE_VERSION, devDir);
+
+  console.log(`[native-build] Resolved headers directory: ${headersDir}`);
+
+  // Check if headers exist; if not, download them
+  if (!existsSync(headersDir)) {
+    console.log(`[native-build] Headers not found. Running node-gyp install...`);
+    const nodeGypBin = resolve(
+      process.cwd(),
+      "node_modules",
+      ".bin",
+      process.platform === "win32" ? "node-gyp.cmd" : "node-gyp"
+    );
+    const installCmd = existsSync(nodeGypBin) ? nodeGypBin : "npx node-gyp";
+    const installResult = spawnSync(
+      installCmd,
+      ["install", TARGET_NODE_VERSION, "--arch=x64"],
+      { shell: true, stdio: "inherit", env: { ...process.env } }
+    );
+    if (installResult.status !== 0) {
+      console.error(`[native-build] ERROR: node-gyp install failed with exit code ${installResult.status}.`);
+      process.exit(installResult.status ?? 1);
+    }
+  }
+
+  // Validate headers
+  const validation = validateHeaders(headersDir, TARGET_NODE_VERSION);
+  if (!validation.valid) {
+    console.error(`[native-build] ERROR: Matching Node headers validation failed:`);
+    for (const err of validation.errors) {
+      console.error(`  - ${err}`);
+    }
+    process.exit(1);
+  }
+
+  const thinLtoValue = validation.config?.variables?.enable_thin_lto;
+  console.log(`[native-build] Headers config.gypi enable_thin_lto: ${thinLtoValue}`);
+  console.log(`[native-build] Headers validated successfully.`);
+
   // Check if cl.exe is present on PATH
   const clCheck = spawnSync("where.exe", ["cl.exe"], { encoding: "utf8" });
   if (clCheck.status !== 0) {
@@ -41,10 +87,10 @@ export function buildNative() {
 
   const command = existsSync(nodeGypBin) ? nodeGypBin : "npx node-gyp";
 
-  console.log(`[native-build] Executing: ${command} rebuild --arch=x64`);
+  console.log(`[native-build] Executing: ${command} rebuild --arch=x64 --nodedir=${headersDir}`);
   const buildResult = spawnSync(
     command,
-    ["rebuild", "--arch=x64"],
+    ["rebuild", "--arch=x64", `--nodedir=${headersDir}`],
     {
       shell: true,
       stdio: "inherit",
