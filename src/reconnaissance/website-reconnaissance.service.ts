@@ -15,6 +15,7 @@ import type {
   ReconnaissanceResult,
   ReconnaissanceCompleteness,
 } from "./reconnaissance-types.js";
+import { WebsiteMapCache } from "./website-map-cache.js";
 
 export interface ReconnaissanceDependencies {
   readonly browser: Pick<SquarespaceBrowserService, "getWebsite" | "listWebsites" | "verifyWebsiteInAuthenticatedAccount">;
@@ -23,6 +24,7 @@ export interface ReconnaissanceDependencies {
 }
 
 export class WebsiteReconnaissanceService {
+  readonly cache = new WebsiteMapCache();
   constructor(private readonly deps: ReconnaissanceDependencies) {}
 
   async inspectWebsite(input: ReconnaissanceInput): Promise<ReconnaissanceResult> {
@@ -87,6 +89,7 @@ export class WebsiteReconnaissanceService {
 
     const completeness = this.determineCompleteness(failedPages.length, truncatedPages.length, filteredPages.length);
 
+
     const confidence: "high" | "medium" | "low" =
       failedPages.length === 0 && truncatedPages.length === 0
         ? "high"
@@ -118,6 +121,9 @@ export class WebsiteReconnaissanceService {
       source: "live_browser_inspection",
       confidence,
     };
+
+    this.cache.set(input.websiteId, map);
+
 
     return {
       map,
@@ -238,12 +244,13 @@ export class WebsiteReconnaissanceService {
 
   private async inspectResponsive(websiteId: string, pageId: string | undefined): Promise<WebsiteMapResponsive> {
     if (!pageId) {
-      return { desktop: null, mobile: null, inspected: false, error: "No page available for responsive inspection" };
+      return { desktop: null, tablet: null, mobile: null, inspected: false, error: "No page available for responsive inspection" };
     }
     try {
       const result = await this.deps.pages.inspectMobileResponsive(websiteId, pageId);
       return {
         desktop: { horizontalOverflow: result.desktop.horizontalOverflow },
+        tablet: null,
         mobile: { horizontalOverflow: result.mobile.horizontalOverflow },
         inspected: true,
         error: null,
@@ -251,6 +258,7 @@ export class WebsiteReconnaissanceService {
     } catch (error) {
       return {
         desktop: null,
+        tablet: null,
         mobile: null,
         inspected: false,
         error: error instanceof Error ? error.message : String(error),

@@ -64,4 +64,27 @@ export function registerReconnaissanceTools(
         }),
       ),
   );
+
+  server.registerTool(
+    "get_website_map",
+    {
+      description: "Retrieve the most recently cached Website Map for a Squarespace website. Returns null if no map has been generated yet. Use inspect_entire_website to generate a map first.",
+      inputSchema: websiteIdSchema,
+      outputSchema,
+      annotations: readOnlyAnnotations,
+    },
+    async ({ website_id }) =>
+      runBrowserTool("get_website_map", () => {
+        const cached = reconnaissance.cache.get(website_id);
+        if (!cached) {
+          return Promise.resolve({ cached: false, map: null, message: "No cached Website Map exists. Run inspect_entire_website first." });
+        }
+        return Promise.resolve({
+          cached: true,
+          cachedAt: cached.cachedAt,
+          isPartial: cached.isPartial,
+          map: cached.map,
+        });
+      }),
+  );
 }

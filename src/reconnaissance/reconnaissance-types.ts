@@ -64,6 +64,7 @@ export interface WebsiteMapDesign {
 
 export interface WebsiteMapResponsive {
   readonly desktop: { horizontalOverflow: boolean } | null;
+  readonly tablet: { horizontalOverflow: boolean } | null;
   readonly mobile: { horizontalOverflow: boolean } | null;
   readonly inspected: boolean;
   readonly error: string | null;
