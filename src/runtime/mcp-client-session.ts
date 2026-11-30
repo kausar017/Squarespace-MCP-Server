@@ -22,6 +22,7 @@ import { registerDesignTools } from "../tools/design-tools.js";
 import { registerHeroTools } from "../tools/hero-tools.js";
 import { registerNavigationSeoSettingsTools } from "../tools/navigation-seo-settings-tools.js";
 import { registerPagesTools } from "../tools/pages-tools.js";
+import { registerReconnaissanceTools } from "../tools/reconnaissance-tools.js";
 import { registerSettingsChangePlanningTools } from "../tools/settings-change-planning-tools.js";
 import { registerSettingsExecutionTools } from "../tools/settings-execution-tools.js";
 import { registerWorkflowTools } from "../tools/workflow-tools.js";
@@ -120,6 +121,7 @@ export class McpClientSession {
 
     // Register all 9 production tool groups onto this session's McpServer
     registerPagesTools(this.server, pages, backups, lock);
+    registerReconnaissanceTools(this.server, browser, pages, design, lock);
     registerDesignTools(this.server, design, lock);
     registerContentTools(this.server, content, lock);
     registerCommerceTools(this.server, commerce, lock);
