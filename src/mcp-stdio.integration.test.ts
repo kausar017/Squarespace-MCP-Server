@@ -1,10 +1,26 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { startStdioServer } from "./index.js";
+import { ConnectionRegistry } from "./connections/connection-registry.js";
+import { JsonFileConnectionMetadataStore } from "./connections/connection-metadata-store.js";
+import type { McpClientSession } from "./runtime/mcp-client-session.js";
+import type { SharedBrowserRuntime } from "./runtime/shared-browser-runtime.js";
+import type { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
 test("MCP server supports stdio handshake, tool discovery, and a local read-only call", async () => {
+  const dataDirectory = await mkdtemp(join(tmpdir(), "stdio-default-writer-"));
+  const lockPath = join(
+    dataDirectory,
+    "universal-cms-agent",
+    ".universal-cms-agent-connections.writer-lock",
+  );
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [
@@ -12,6 +28,7 @@ test("MCP server supports stdio handshake, tool discovery, and a local read-only
       resolve(process.cwd(), "src", "index.ts"),
     ],
     cwd: process.cwd(),
+    env: { ...process.env, LOCALAPPDATA: dataDirectory },
     stderr: "pipe",
   });
   const client = new Client({ name: "stdio-integration-test", version: "1.0.0" });
@@ -44,5 +61,57 @@ test("MCP server supports stdio handshake, tool discovery, and a local read-only
     assert.ok(result.content.some((item) => item.type === "text"));
   } finally {
     await client.close();
+    const deadline = Date.now() + 5_000;
+    while (existsSync(lockPath) && Date.now() < deadline) {
+      await new Promise((resolveWait) => setTimeout(resolveWait, 25));
+    }
+    assert.equal(existsSync(lockPath), false, "Stdio EOF must release the metadata writer.");
+    await rm(dataDirectory, { recursive: true, force: true });
+  }
+});
+
+test("stdio composition owns and releases its metadata writer", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "stdio-connection-writer-"));
+  const filePath = join(directory, "connections.json");
+  let server: Awaited<ReturnType<typeof startStdioServer>> | undefined;
+
+  try {
+    server = await startStdioServer({
+      connectionMetadataStore: new JsonFileConnectionMetadataStore(filePath),
+      installSignalHandlers: false,
+      loadEnvFile: false,
+      factories: {
+        createRuntime: () => ({
+          shutdown: async () => {},
+        }) as SharedBrowserRuntime,
+        createTransport: () => ({
+          onclose: undefined,
+        }) as StdioServerTransport,
+        createSession: () => ({
+          server: { connect: async () => {} },
+          close: async () => {},
+        }) as unknown as McpClientSession,
+      },
+    });
+
+    await server.connectionRegistry.create("squarespace");
+    await assert.rejects(
+      ConnectionRegistry.open({ store: new JsonFileConnectionMetadataStore(filePath) }),
+      (error: unknown) => error instanceof Error &&
+        "code" in error &&
+        error.code === "CONNECTION_WRITER_UNAVAILABLE",
+    );
+
+    await server.shutdown();
+    server = undefined;
+
+    const recovered = await ConnectionRegistry.open({
+      store: new JsonFileConnectionMetadataStore(filePath),
+    });
+    assert.equal((await recovered.list()).length, 1);
+    await recovered.close();
+  } finally {
+    if (server) await server.shutdown();
+    await rm(directory, { recursive: true, force: true });
   }
 });

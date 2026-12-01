@@ -8,6 +8,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { BrowserOperationLock } from "../browser/browser-operation-lock.js";
 import { BrowserProfileOwnership } from "../browser/browser-profile-ownership.js";
+import { ConnectionRegistry } from "../connections/connection-registry.js";
+import type { CmsConnectionAdapter } from "../connections/connection-types.js";
 import { createMcpClientSession } from "./mcp-client-session.js";
 import { SharedBrowserRuntime } from "./shared-browser-runtime.js";
 
@@ -113,6 +115,64 @@ test("browser operations from two MCP sessions serialize on their shared lock", 
       run(sessionB.browserOperationLock),
     ]);
     assert.equal(maximumActive, 1);
+  } finally {
+    await sessionA.close();
+    await sessionB.close();
+    await runtime.shutdown();
+    await rm(profileDirectory, { recursive: true, force: true });
+  }
+});
+
+test("connection selection is isolated per MCP client session", async () => {
+  const profileDirectory = await mkdtemp(join(tmpdir(), "connection-selection-test-"));
+  const runtime = new SharedBrowserRuntime({ profileDirectory });
+  runtime.browserService.close = async () => undefined;
+  await runtime.initialize();
+
+  const adapter: CmsConnectionAdapter = {
+    cms: "squarespace",
+    async connect() {},
+    async validate(): Promise<"connected"> {
+      return "connected";
+    },
+    async disconnect() {},
+  };
+  const registry = ConnectionRegistry.inMemory({ adapters: [adapter] });
+  const connectionA = await registry.create("squarespace");
+  const connectionB = await registry.create("squarespace");
+  await registry.connect(connectionA.id);
+  await registry.connect(connectionB.id);
+
+  const sessionA = createMcpClientSession(
+    runtime,
+    InMemoryTransport.createLinkedPair()[1],
+    { connectionRegistry: registry },
+  );
+  const sessionB = createMcpClientSession(
+    runtime,
+    InMemoryTransport.createLinkedPair()[1],
+    { connectionRegistry: registry },
+  );
+
+  try {
+    assert.notEqual(sessionA.connectionSelection, sessionB.connectionSelection);
+    await sessionA.connectionSelection.select(connectionA.id);
+    assert.equal((await sessionA.connectionSelection.resolve()).id, connectionA.id);
+    await assert.rejects(
+      sessionB.connectionSelection.resolve(),
+      (error: unknown) =>
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "CONNECTION_AMBIGUOUS",
+    );
+
+    await sessionB.connectionSelection.select(connectionB.id);
+    assert.equal((await sessionB.connectionSelection.resolve()).id, connectionB.id);
+    assert.equal((await sessionA.connectionSelection.resolve()).id, connectionA.id);
+
+    await sessionA.close();
+    assert.equal(sessionA.connectionSelection.selectedId, undefined);
+    assert.equal((await sessionB.connectionSelection.resolve()).id, connectionB.id);
   } finally {
     await sessionA.close();
     await sessionB.close();

@@ -34,6 +34,10 @@ import { SquarespaceWorkflowAdapter } from "../workflow/squarespace-workflow.ada
 import { WebsiteWorkflowService } from "../workflow/website-workflow.service.js";
 import { WebsiteReconnaissanceService } from "../reconnaissance/website-reconnaissance.service.js";
 import { WebsiteUnderstandingService } from "../understanding/website-understanding.service.js";
+import {
+  ConnectionRegistry,
+  ConnectionSelection,
+} from "../connections/connection-registry.js";
 import type { SharedBrowserRuntime } from "./shared-browser-runtime.js";
 import {
   outputSchema,
@@ -44,6 +48,7 @@ export interface McpClientSessionOptions {
   sessionId?: string | undefined;
   sharedRuntime: SharedBrowserRuntime;
   operationLock: BrowserOperationLock;
+  connectionRegistry?: ConnectionRegistry | undefined;
   serverName?: string | undefined;
   serverVersion?: string | undefined;
 }
@@ -54,11 +59,15 @@ export class McpClientSession {
   public readonly mutationApproval: MutationApprovalGuard;
   public readonly workflow: WebsiteWorkflowService;
   public readonly browserOperationLock: BrowserOperationLock;
+  public readonly connectionRegistry: ConnectionRegistry;
+  public readonly connectionSelection: ConnectionSelection;
   public isClosed = false;
 
   constructor(options: McpClientSessionOptions) {
     this.sessionId = options.sessionId ?? randomUUID();
     this.browserOperationLock = options.operationLock;
+    this.connectionRegistry = options.connectionRegistry ?? ConnectionRegistry.inMemory();
+    this.connectionSelection = new ConnectionSelection(this.connectionRegistry);
     const serverName = options.serverName ?? "squarespace-mcp-server";
     const serverVersion = options.serverVersion ?? "0.1.0";
 
@@ -151,6 +160,7 @@ export class McpClientSession {
   async close(): Promise<void> {
     if (this.isClosed) return;
     this.isClosed = true;
+    this.connectionSelection.clear();
     try {
       await this.server.close();
     } catch {
@@ -171,12 +181,14 @@ export function createMcpClientSession(
     serverName?: string | undefined;
     serverVersion?: string | undefined;
     operationLock?: BrowserOperationLock | undefined;
+    connectionRegistry?: ConnectionRegistry | undefined;
   } = {},
 ): McpClientSession {
   void transport; // transport is bound by the caller via session.server.connect(transport)
   return new McpClientSession({
     sharedRuntime: runtime,
     operationLock: options.operationLock ?? new BrowserOperationLock(),
+    connectionRegistry: options.connectionRegistry,
     serverName: options.serverName,
     serverVersion: options.serverVersion,
   });

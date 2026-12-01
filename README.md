@@ -86,6 +86,50 @@ contexts, cookies, storage state, credentials, or arbitrary page evaluation.
 Capabilities that a provider does not implement return an explicit
 `unsupported` result; no shared-browser connection is implied.
 
+### Universal connection foundation
+
+The connection registry stores only an opaque connection ID, CMS identifier,
+lifecycle status, and timestamps. Production stdio and HTTP compositions keep
+this metadata in `universal-cms-agent/connections.json` under the user's OS
+data directory; the path can be obtained with
+`defaultConnectionMetadataPath()`. Browser profiles, cookies, API keys, and
+other authentication material are not part of this metadata contract.
+
+Persistent registries acquire an exclusive writer lock in the canonical
+metadata directory before loading state. This is enforced by an atomic
+exclusive-create operation on the local filesystem and applies to stdio, HTTP,
+and direct `JsonFileConnectionMetadataStore` users. Only one process may own
+that directory's writer; other instances fail startup rather than loading a
+stale snapshot and overwriting updates. The lock remains held until the
+composition has drained its MCP sessions and shut down its runtime. A failed
+shutdown retains ownership.
+
+The lock file is
+`.universal-cms-agent-connections.writer-lock`. A normal shutdown removes it.
+After a process crash it may remain; startup deliberately fails closed and
+never removes a stale lock automatically. An operator must verify that the
+recorded owner process has stopped before removing the lock file and retrying.
+The lock contains only process/lease metadata, not CMS credentials or browser
+session data. This guarantee depends on atomic exclusive file creation and is
+supported for local filesystems, not shared/network filesystems. The process
+model for persistent metadata is therefore **one writer process per canonical
+data directory**; multiple MCP client sessions may share that process and
+registry, but separate stdio/HTTP processes cannot concurrently own the same
+metadata directory.
+When a caller injects an already-open registry into a composition, the caller
+retains responsibility for closing that registry.
+Custom metadata-store implementations supplied through the store interface
+must enforce the same exclusive `openWriter()` contract; the registry cannot
+independently verify a custom store's locking semantics.
+
+Connection selection is held per MCP client session and is not restored after a
+process restart. Records that were connecting or connected at shutdown are
+recovered as `needs_reconnect`; persisted metadata does not prove that an
+authentication session is still valid. This is the CMS-independent Phase 1
+foundation only: no Squarespace connection adapter or connection-management
+tools are registered yet, and existing Squarespace browser/profile behavior
+remains unchanged.
+
 ## Configuration and credentials
 
 

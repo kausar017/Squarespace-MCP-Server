@@ -1244,7 +1244,9 @@ function verifyOperationResult(
   if (result.saved !== true) return "not_verified";
 
   if (strategy === "content_saved_and_reinspected") {
-    if (result.verified !== true || result.published !== false) {
+    const confirmedNotPublished = result.published === false ||
+      (result.published === undefined && result.explicitPublishClicked === false);
+    if (result.verified !== true || !confirmedNotPublished) {
       return "not_verified";
     }
     return "verified";

@@ -6,6 +6,9 @@ import { tmpdir } from "node:os";
 
 import { MockInstanceOwnershipProvider } from "../instance-ownership/mock-instance-ownership.js";
 import { ServiceLifecycleCoordinator, runService, createProductionService } from "./main.js";
+import { ConnectionRegistry } from "../connections/connection-registry.js";
+import { JsonFileConnectionMetadataStore } from "../connections/connection-metadata-store.js";
+import type { CmsConnectionAdapter } from "../connections/connection-types.js";
 import { BrowserOperationLock } from "../browser/browser-operation-lock.js";
 import { BrowserProfileOwnership } from "../browser/browser-profile-ownership.js";
 
@@ -90,6 +93,7 @@ test("production composition: registers production tools for client sessions wit
 
   try {
     let capturedSessionFactory: (() => Promise<any>) | undefined;
+    const connectionRegistry = ConnectionRegistry.inMemory();
 
     const fakeBrowser = {
       close: async () => {},
@@ -99,6 +103,7 @@ test("production composition: registers production tools for client sessions wit
       ownershipIdentity: "test-prod-tools",
       profileDirectory: tempDir,
       ownershipProvider: provider,
+      connectionRegistry,
       browserRuntimeFactory: (opts) => {
         return {
           browserService: fakeBrowser,
@@ -143,6 +148,13 @@ test("production composition: registers production tools for client sessions wit
       session2.workflow,
       "Workflow services must be isolated per session.",
     );
+    assert.equal(session1.connectionRegistry, connectionRegistry);
+    assert.equal(session2.connectionRegistry, connectionRegistry);
+    assert.notEqual(
+      session1.connectionSelection,
+      session2.connectionSelection,
+      "Connection selection must be isolated per MCP session.",
+    );
 
     // Verify session close cleans up
     await session1.close();
@@ -153,6 +165,110 @@ test("production composition: registers production tools for client sessions wit
     await coordinator.shutdown();
   } finally {
     await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("service composition restores metadata but never restores a connected session", async () => {
+  MockInstanceOwnershipProvider.resetGlobalState();
+  const directory = await mkdtemp(join(tmpdir(), "prod-connection-restart-"));
+  const store = new JsonFileConnectionMetadataStore(join(directory, "connections.json"));
+  const adapter: CmsConnectionAdapter = {
+    cms: "squarespace",
+    async connect() {},
+    async validate(): Promise<"connected"> {
+      return "connected";
+    },
+    async disconnect() {},
+  };
+  const seedRegistry = await ConnectionRegistry.open({ store, adapters: [adapter] });
+  const connection = await seedRegistry.create("squarespace");
+  await seedRegistry.connect(connection.id);
+  await seedRegistry.close();
+
+  try {
+    const coordinator = new ServiceLifecycleCoordinator({
+      ownershipIdentity: "test-connection-restart",
+      profileDirectory: join(directory, "browser-profile"),
+      ownershipProvider: new MockInstanceOwnershipProvider(),
+      connectionMetadataStore: store,
+      browserRuntimeFactory: (options) => ({
+        browserService: { close: async () => {} } as any,
+        profileDirectory: options.profileDirectory,
+        isShutDown: false,
+        constructedAt: new Date(),
+        initialize: async () => {},
+        shutdown: async () => {},
+      }) as any,
+      gatewayFactory: () => ({
+        isRunning: false,
+        isStopped: false,
+        setSessionFactory: () => {},
+        start: async () => {},
+        stop: async () => {},
+      }) as any,
+    });
+
+    await coordinator.start();
+    assert.equal(
+      (await coordinator.getConnectionRegistry()!.get(connection.id)).status,
+      "needs_reconnect",
+    );
+    await coordinator.shutdown();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("HTTP composition owns the metadata writer until shutdown and releases it for restart", async () => {
+  MockInstanceOwnershipProvider.resetGlobalState();
+  const directory = await mkdtemp(join(tmpdir(), "prod-connection-writer-"));
+  const filePath = join(directory, "connections.json");
+  const coordinator = new ServiceLifecycleCoordinator({
+    ownershipIdentity: "test-connection-writer",
+    profileDirectory: join(directory, "browser-profile"),
+    ownershipProvider: new MockInstanceOwnershipProvider(),
+    connectionMetadataStore: new JsonFileConnectionMetadataStore(filePath),
+    browserRuntimeFactory: (options) => ({
+      browserService: { close: async () => {} } as any,
+      profileDirectory: options.profileDirectory,
+      isShutDown: false,
+      constructedAt: new Date(),
+      initialize: async () => {},
+      shutdown: async () => {},
+    }) as any,
+    gatewayFactory: () => ({
+      isRunning: false,
+      isStopped: false,
+      setSessionFactory: () => {},
+      start: async () => {},
+      stop: async () => {},
+    }) as any,
+  });
+
+  try {
+    await coordinator.start();
+    const registry = coordinator.getConnectionRegistry();
+    assert.ok(registry);
+    await registry.create("squarespace");
+
+    await assert.rejects(
+      ConnectionRegistry.open({ store: new JsonFileConnectionMetadataStore(filePath) }),
+      (error: unknown) => error instanceof Error &&
+        "code" in error &&
+        error.code === "CONNECTION_WRITER_UNAVAILABLE",
+    );
+
+    await coordinator.shutdown();
+    const restarted = await ConnectionRegistry.open({
+      store: new JsonFileConnectionMetadataStore(filePath),
+    });
+    assert.equal((await restarted.list()).length, 1);
+    await restarted.close();
+  } finally {
+    if (coordinator.getStatus() !== "stopped" && coordinator.getStatus() !== "unstarted") {
+      await coordinator.shutdown();
+    }
+    await rm(directory, { recursive: true, force: true });
   }
 });
 

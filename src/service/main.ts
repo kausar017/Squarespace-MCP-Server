@@ -10,6 +10,12 @@ import {
 import { NativeWindowsInstanceOwnershipProvider } from "../instance-ownership/native-instance-ownership.js";
 import { SharedBrowserRuntime, type SharedBrowserRuntimeOptions } from "../runtime/shared-browser-runtime.js";
 import { McpClientSession } from "../runtime/mcp-client-session.js";
+import { ConnectionRegistry } from "../connections/connection-registry.js";
+import {
+  defaultConnectionMetadataPath,
+  JsonFileConnectionMetadataStore,
+} from "../connections/connection-metadata-store.js";
+import type { ConnectionMetadataStore } from "../connections/connection-types.js";
 import { StreamableHttpGateway, type StreamableHttpGatewayOptions } from "../http/streamable-http-gateway.js";
 import { logError, logInfo } from "../utils/logger.js";
 
@@ -26,12 +32,16 @@ export interface ServiceOptions {
   simulateRuntimeShutdownFailure?: boolean | undefined;
   simulateGatewayShutdownFailure?: boolean | undefined;
   operationLock?: BrowserOperationLock | undefined;
+  connectionRegistry?: ConnectionRegistry | undefined;
+  connectionMetadataStore?: ConnectionMetadataStore | undefined;
 }
 
 export class ServiceLifecycleCoordinator {
   private lease: InstanceOwnershipLease | undefined = undefined;
   private runtime: SharedBrowserRuntime | undefined = undefined;
   private gateway: StreamableHttpGateway | undefined = undefined;
+  private connectionRegistry: ConnectionRegistry | undefined = undefined;
+  private ownsConnectionRegistry = false;
   private status: ServiceStatus = "unstarted";
   private shutdownPromise: Promise<void> | undefined = undefined;
 
@@ -53,6 +63,10 @@ export class ServiceLifecycleCoordinator {
     return this.gateway;
   }
 
+  getConnectionRegistry(): ConnectionRegistry | undefined {
+    return this.connectionRegistry;
+  }
+
   async start(): Promise<void> {
     if (this.status !== "unstarted") {
       throw new Error(`Cannot start service: current status is '${this.status}'.`);
@@ -66,6 +80,15 @@ export class ServiceLifecycleCoordinator {
     this.lease = await ownershipProvider.acquire(this.options.ownershipIdentity);
 
     try {
+      if (this.options.connectionRegistry) {
+        this.connectionRegistry = this.options.connectionRegistry;
+      } else {
+        this.connectionRegistry = this.options.connectionMetadataStore
+          ? await ConnectionRegistry.open({ store: this.options.connectionMetadataStore })
+          : ConnectionRegistry.inMemory();
+        this.ownsConnectionRegistry = true;
+      }
+
       // 2. Validate browser profile ownership marker
       const profileDir = resolveProfileDirectory(this.options.profileDirectory);
       await BrowserProfileOwnership.assertProfileAvailable(profileDir);
@@ -90,6 +113,7 @@ export class ServiceLifecycleCoordinator {
 
       const operationLock = this.options.operationLock ?? new BrowserOperationLock();
       const sharedRuntime = this.runtime;
+      const connectionRegistry = this.connectionRegistry;
 
       this.gateway = this.options.gatewayFactory
         ? this.options.gatewayFactory(gatewayOptions)
@@ -99,6 +123,7 @@ export class ServiceLifecycleCoordinator {
               return new McpClientSession({
                 sharedRuntime,
                 operationLock,
+                connectionRegistry,
               });
             },
           });
@@ -113,6 +138,7 @@ export class ServiceLifecycleCoordinator {
           return new McpClientSession({
             sharedRuntime,
             operationLock,
+            connectionRegistry,
           });
         });
       }
@@ -125,6 +151,17 @@ export class ServiceLifecycleCoordinator {
         pipeName: this.lease.pipeName,
       });
     } catch (startupError) {
+      if (this.ownsConnectionRegistry && this.connectionRegistry) {
+        try {
+          await this.connectionRegistry.close();
+          this.ownsConnectionRegistry = false;
+        } catch (cleanupError) {
+          startupError = new AggregateError(
+            [startupError, cleanupError],
+            "Service startup failed and the connection registry could not release its writer ownership.",
+          );
+        }
+      }
       // Startup failed after lease acquisition: release lease cleanly
       if (this.lease) {
         try {
@@ -163,6 +200,11 @@ export class ServiceLifecycleCoordinator {
         // 2. Browser runtime shutdown: close browser, remove profile marker
         if (this.runtime && !this.runtime.isShutDown) {
           await this.runtime.shutdown();
+        }
+
+        if (this.ownsConnectionRegistry && this.connectionRegistry) {
+          await this.connectionRegistry.close();
+          this.ownsConnectionRegistry = false;
         }
 
         // 3. ONLY after BOTH gateway and runtime shutdown succeed:
@@ -213,8 +255,13 @@ export interface ProductionServiceOptions extends ServiceOptions {
 export async function createProductionService(
   options: ProductionServiceOptions = {},
 ): Promise<ServiceLifecycleCoordinator> {
+  const defaultMetadataStore =
+    options.connectionRegistry || options.connectionMetadataStore
+      ? {}
+      : { connectionMetadataStore: new JsonFileConnectionMetadataStore(defaultConnectionMetadataPath()) };
   const coordinator = new ServiceLifecycleCoordinator({
     ...options,
+    ...defaultMetadataStore,
     // Production requires real native ownership - no silent fallback
     ownershipProvider: options.ownershipProvider ?? new NativeWindowsInstanceOwnershipProvider(),
   });
