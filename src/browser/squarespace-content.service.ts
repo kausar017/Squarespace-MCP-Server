@@ -115,6 +115,8 @@ type ContentBackups = Pick<
 >;
 
 export class SquarespaceContentService {
+  private readonly navigationStates = new Map<string, number>();
+
   constructor(
     private readonly browser: ContentBrowser,
     private readonly pages: ContentPages,
@@ -250,6 +252,7 @@ export class SquarespaceContentService {
     const ownedController = execution ? undefined : context as ExecutionController;
     let activeEditorFrame: Frame | undefined;
     let activeBlockId = input.block_id ?? "";
+    this.navigationStates.clear();
     try {
       const run = (): Promise<NativeTextBlockResult> => withBrowserExecutionContext(context, async (): Promise<NativeTextBlockResult> => {
       this.approval.assertAuthorized({ scope: operationScope, ...authorizationExpectation });
@@ -316,8 +319,10 @@ export class SquarespaceContentService {
       await this.browser.openWebsiteUrl(input.website_id, editorUrl, context);
       const page = await this.browser.getCurrentPage();
       await this.assertPageUrl(page, editorUrl);
+      this.assertNavigationProgress(`published:${page.url()}`);
       await this.clickOne(page.getByRole("button", { name: "Edit", exact: true }), "Edit", context);
       await this.waitForEditor(page, context);
+      this.assertNavigationProgress(`editor:${page.url()}`);
       const frame = await this.findTargetPageFrame(page, targetUrl);
       activeEditorFrame = frame;
       const section = frame.locator(`[data-section-id=${cssAttributeValue(input.section_id)}]`);
@@ -533,6 +538,7 @@ export class SquarespaceContentService {
     explicitPublishClicked: false;
     verified: true;
   }> {
+    this.navigationStates.clear();
     const input = addTextSectionInputSchema.parse(rawInput);
     const proposalInput = textSectionMutationProposal({
       websiteId: input.website_id,
@@ -576,13 +582,16 @@ export class SquarespaceContentService {
     );
     execution?.endStage("backup");
 
-    const editorUrl = new URL("/config/website", website.url).toString();
+    // Never start content mutation from a Settings route. The exact resolved
+    // Home URL is the only content-editor entry point for this operation.
+    const editorUrl = homeUrl;
     execution?.startStage("editor_setup");
     execution?.checkpoint();
     execution?.beforeBrowserAction();
     await this.browser.openWebsiteUrl(input.website_id, editorUrl, execution);
     const page = await this.browser.getCurrentPage();
     await this.assertPageUrl(page, editorUrl);
+    this.assertNavigationProgress(`published:${page.url()}`);
     execution?.recordDomInspection();
     await this.assertPublishedHomePreview(page);
     await this.clickOne(
@@ -591,6 +600,7 @@ export class SquarespaceContentService {
       execution,
     );
     await this.waitForEditor(page, execution);
+    this.assertNavigationProgress(`editor:${page.url()}`);
     execution?.endStage("editor_setup");
 
     execution?.startStage("section_creation");
@@ -875,8 +885,17 @@ export class SquarespaceContentService {
   ): Promise<void> {
     await this.resolveVisibleEnabledControl(page, SAVE_CONTROL_SELECTORS, "Save", execution);
     await this.resolveVisibleEnabledControl(page, EXIT_CONTROL_SELECTORS, "Exit", execution);
-    execution?.recordDomInspection();
-    await this.assertPublishedHomePreview(page);
+  }
+
+  private assertNavigationProgress(state: string): void {
+    const count = (this.navigationStates.get(state) ?? 0) + 1;
+    this.navigationStates.set(state, count);
+    if (count >= 2) {
+      throw new SquarespaceBrowserError(
+        "CONTENT_EDITOR_NAVIGATION_STALLED",
+        "The browser returned to the same Squarespace UI state instead of reaching the content editor. No further navigation retries were attempted.",
+      );
+    }
   }
 
   private async findHomeFrame(page: Page, homeUrl: string): Promise<Frame> {

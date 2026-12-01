@@ -25,6 +25,7 @@ test("MCP server supports stdio handshake, tool discovery, and a local read-only
     const { tools } = await client.listTools();
     assert.ok(tools.some((tool) => tool.name === "get_commerce_capabilities"));
     assert.ok(tools.some((tool) => tool.name === "get_workflow_status"));
+    assert.ok(tools.some((tool) => tool.name === "execute_edit_plan"));
 
     const failure = await client.callTool({
       name: "get_workflow_status",

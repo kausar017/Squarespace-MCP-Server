@@ -1,32 +1,14 @@
-import { randomUUID, createHash } from "node:crypto";
 import type { WebsiteWorkflowService } from "../workflow/website-workflow.service.js";
-import type { WorkflowAdapter } from "../workflow/workflow-types.js";
+import type { ClientBrief } from "../workflow/workflow-types.js";
 import type { EditPlan, EditPlanStep } from "../understanding/semantic-types.js";
-import type { WebsiteUnderstanding } from "../understanding/semantic-types.js";
-import type { TargetResolutionResult } from "../understanding/semantic-types.js";
 import type { ExecutionMetrics } from "../execution/execution-telemetry.js";
+import type { BrowserOperationLock } from "../browser/browser-operation-lock.js";
 import { logInfo, logError } from "../utils/logger.js";
 
 export interface EditPlanExecutionOptions {
   websiteId: string;
   cms: string;
-  brief: {
-    businessType: string;
-    websiteGoals: string[];
-    targetAudience: string[];
-    requiredPages: Array<{
-      name: string;
-      purpose: string;
-      sections: Array<{ name: string; goal: string }>;
-      seoRequirements: string[];
-    }>;
-    requiredFeatures: string[];
-    contentRequirements: string[];
-    designPreferences: string[];
-    assetRequirements: string[];
-    responsiveRequirements: string[];
-    openQuestions: string[];
-  };
+  brief: ClientBrief;
   designSpecification?: {
     source: "client_notes" | "human_analysis" | "external_vision_analysis";
     referenceDescription: string;
@@ -39,19 +21,19 @@ export interface EditPlanExecutionOptions {
     responsiveBehavior: string[];
     pixelComparisonVerified: boolean;
   };
-  maxConcurrentTasks?: number;
   timeoutMs?: number;
   maxBrowserActions?: number;
 }
 
 export interface EditPlanExecutionResult {
-  workflowId: string;
-  status: "completed" | "partial" | "failed" | "awaiting_approval";
+  workflowId: string | null;
+  status: "completed" | "partial" | "failed";
+  limitations: string[];
   executedSteps: Array<{
     stepId: string;
     action: string;
     target: string;
-    status: "succeeded" | "failed" | "skipped";
+    status: "succeeded" | "failed" | "skipped" | "unsupported";
     result?: unknown;
     error?: string;
   }>;
@@ -75,23 +57,57 @@ export interface EditPlanExecutionResult {
 export class EditPlanExecutionService {
   constructor(
     private readonly workflowService: WebsiteWorkflowService,
-    private readonly adapters: Map<string, WorkflowAdapter>,
+    private readonly browserOperationLock: BrowserOperationLock,
   ) {}
 
   async executeEditPlan(
     editPlan: EditPlan,
-    understanding: WebsiteUnderstanding,
-    targetResolution: TargetResolutionResult,
     options: EditPlanExecutionOptions,
   ): Promise<EditPlanExecutionResult> {
     const startTime = Date.now();
+    if (editPlan.websiteId !== options.websiteId) {
+      throw new Error("The edit plan website ID does not match the selected website.");
+    }
+
+    const supportedActions = new Set(["create_section", "edit_text", "add_block"]);
+    const unsupportedSteps = editPlan.steps.filter(
+      (step) => !step.supported || !supportedActions.has(step.action),
+    );
+    if (editPlan.steps.length === 0 || editPlan.steps.length > 10 || unsupportedSteps.length > 0) {
+      const unsupportedIds = new Set(unsupportedSteps.map((step) => step.id));
+      const reason = editPlan.steps.length === 0
+        ? "The edit plan contains no executable steps."
+        : editPlan.steps.length > 10
+          ? "Edit plans are limited to 10 workflow tasks per approved execution."
+          : "The plan contains an operation that is unsupported by the verified native Text Block workflow.";
+      return {
+        workflowId: null,
+        status: "failed",
+        limitations: editPlan.steps.flatMap((step) => step.limitation ? [step.limitation] : []),
+        executedSteps: editPlan.steps.map((step) => ({
+          stepId: step.id,
+          action: step.action,
+          target: formatTarget(step),
+          status: unsupportedIds.has(step.id) ? "unsupported" : "skipped",
+          error: unsupportedIds.has(step.id) ? step.limitation ?? reason : reason,
+        })),
+        executionMetrics: {
+          totalSteps: editPlan.steps.length,
+          succeeded: 0,
+          failed: 0,
+          skipped: editPlan.steps.length - unsupportedSteps.length,
+          durationMs: Date.now() - startTime,
+        },
+      };
+    }
+
     logInfo("edit_plan_execution_started", {
       planId: editPlan.planId,
       steps: editPlan.steps.length,
       websiteId: options.websiteId,
     });
 
-    const workflowTasks = this.convertEditPlanToWorkflowTasks(editPlan, understanding, targetResolution, options);
+    const workflowTasks = this.convertEditPlanToWorkflowTasks(editPlan);
 
     const planInput = {
       cms: options.cms,
@@ -101,40 +117,53 @@ export class EditPlanExecutionService {
       tasks: workflowTasks,
     };
 
-    const plannedWorkflow = await this.workflowService.planWorkflow(planInput);
+    const plannedWorkflow = await this.browserOperationLock.runExclusive(
+      () => this.workflowService.planWorkflow(planInput),
+    );
 
     const unsupportedTasks = plannedWorkflow.tasks.filter(t => t.status === "unsupported");
     if (unsupportedTasks.length > 0) {
       logError("edit_plan_unsupported_tasks", undefined, {
         unsupported: unsupportedTasks.map(t => ({ action: t.action, limitation: t.limitation })),
       });
-    }
-
-    const requiresApproval = plannedWorkflow.tasks.some(t => t.approvalRequired);
-    let executionResult;
-
-    if (requiresApproval) {
-      logInfo("edit_plan_awaiting_approval", {
-        workflowId: plannedWorkflow.workflowId,
-      });
       return {
         workflowId: plannedWorkflow.workflowId,
-        status: "awaiting_approval",
-        executedSteps: [],
+        status: "failed",
+        limitations: unsupportedTasks.map((task) => task.limitation ?? "The workflow adapter does not support this operation."),
+        executedSteps: editPlan.steps.map((step) => ({
+          stepId: step.id,
+          action: step.action,
+          target: formatTarget(step),
+          status: "unsupported",
+          error: plannedWorkflow.tasks.find((task) => task.action === this.mapEditActionToWorkflowAction(step.action))?.limitation
+            ?? "The workflow adapter does not support this operation.",
+        })),
         executionMetrics: {
           totalSteps: editPlan.steps.length,
           succeeded: 0,
           failed: 0,
-          skipped: 0,
+          skipped: editPlan.steps.length,
           durationMs: Date.now() - startTime,
         },
       };
     }
 
+    const approvalTaskIds = plannedWorkflow.tasks
+      .filter((task) => task.approvalRequired)
+      .map((task) => task.id);
+    if (approvalTaskIds.length > 0) {
+      await this.workflowService.approveTasks({
+        workflow_id: plannedWorkflow.workflowId,
+        plan_fingerprint: plannedWorkflow.fingerprint,
+        task_ids: approvalTaskIds,
+      });
+    }
+
+    let executionResult;
     try {
       executionResult = await this.workflowService.executeWorkflow({
         workflow_id: plannedWorkflow.workflowId,
-        max_tasks: options.maxConcurrentTasks ?? 1,
+        max_tasks: Math.max(1, plannedWorkflow.tasks.length),
         timeout_ms: options.timeoutMs ?? 180000,
         max_browser_actions: options.maxBrowserActions ?? 100,
         retry_failed_read_only: false,
@@ -146,6 +175,7 @@ export class EditPlanExecutionService {
       return {
         workflowId: plannedWorkflow.workflowId,
         status: "failed",
+        limitations: [],
         executedSteps: this.mapExecutionErrors(editPlan, error),
         executionMetrics: {
           totalSteps: editPlan.steps.length,
@@ -162,9 +192,6 @@ export class EditPlanExecutionService {
 
   private convertEditPlanToWorkflowTasks(
     editPlan: EditPlan,
-    understanding: WebsiteUnderstanding,
-    targetResolution: TargetResolutionResult,
-    options: EditPlanExecutionOptions,
   ): Array<{
     action: string;
     page_id?: string;
@@ -188,7 +215,7 @@ export class EditPlanExecutionService {
 
     for (const step of editPlan.steps) {
       const workflowAction = this.mapEditActionToWorkflowAction(step.action);
-      const task = this.convertStepToTask(step, workflowAction, understanding, targetResolution, options);
+      const task = this.convertStepToTask(step, workflowAction);
       if (task) {
         tasks.push(task);
       }
@@ -199,19 +226,9 @@ export class EditPlanExecutionService {
 
   private mapEditActionToWorkflowAction(editAction: string): string {
     const actionMap: Record<string, string> = {
-      "create_section": "create_section",
-      "edit_text": "edit_text",
-      "edit_button": "edit_button",
-      "style_section": "style_section",
+      "create_section": "add_text_section",
+      "edit_text": "edit_text_block",
       "add_block": "add_block",
-      "delete_block": "delete_block",
-      "move_block": "move_block",
-      "edit_image": "edit_text",
-      "style_block": "edit_text",
-      "create_page": "create_page",
-      "add_text_section": "add_text_section",
-      "add_text_block": "add_text_block",
-      "edit_text_block": "edit_text_block",
     };
     return actionMap[editAction] || editAction;
   }
@@ -219,9 +236,6 @@ export class EditPlanExecutionService {
   private convertStepToTask(
     step: EditPlanStep,
     workflowAction: string,
-    understanding: WebsiteUnderstanding,
-    targetResolution: TargetResolutionResult,
-    options: EditPlanExecutionOptions,
   ): {
     action: string;
     page_id?: string;
@@ -232,11 +246,6 @@ export class EditPlanExecutionService {
     text_color?: string;
     confirm_potentially_live_save?: boolean;
   } | null {
-    const target = targetResolution.candidates.find(t => t.pageId === step.target.pageId && t.sectionId === step.target.sectionId && t.blockId === step.target.blockId);
-    if (!target && targetResolution.primaryTarget) {
-      // Use primary target if specific target not found
-    }
-
     const task: {
       action: string;
       page_id?: string;
@@ -251,15 +260,15 @@ export class EditPlanExecutionService {
     };
 
     task.page_id = step.target.pageId;
-    if (step.target.sectionId) task.section_id = step.target.sectionId;
+    if (workflowAction !== "add_text_section" && step.target.sectionId) {
+      task.section_id = step.target.sectionId;
+    }
     if (step.target.blockId) task.block_id = step.target.blockId;
 
     // Extract text from payload
     if (typeof step.payload.text === "string") task.text = step.payload.text;
     if (typeof step.payload.backgroundColor === "string") task.background_color = step.payload.backgroundColor;
     if (typeof step.payload.textColor === "string") task.text_color = step.payload.textColor;
-
-    task.confirm_potentially_live_save = true;
 
     return task;
   }
@@ -313,19 +322,28 @@ export class EditPlanExecutionService {
     },
     durationMs: number,
   ): EditPlanExecutionResult {
+    const executedTasksById = new Map(
+      executionResult.executedTasks.map((task) => [task.taskId, task]),
+    );
     const executedSteps = editPlan.steps.map((step, index) => {
-      const executedTask = executionResult.executedTasks[index];
-      const plannedTask = executionResult.tasks.find(t => t.action === this.mapEditActionToWorkflowAction(step.action));
-
-      const stepStatus = (plannedTask?.status === "succeeded" ? "succeeded" : "failed") as "succeeded" | "failed" | "skipped";
+      const plannedTask = executionResult.tasks[index];
+      const executedTask = plannedTask ? executedTasksById.get(plannedTask.id) : undefined;
+      const stepStatus: EditPlanExecutionResult["executedSteps"][number]["status"] =
+        plannedTask?.status === "succeeded"
+        ? "succeeded"
+        : plannedTask?.status === "unsupported"
+          ? "unsupported"
+          : plannedTask?.status === "pending" || plannedTask?.status === "blocked"
+            ? "skipped"
+            : "failed";
       const stepError = plannedTask?.error ?? "";
 
       return {
         stepId: step.id,
         action: step.action,
-        target: `${step.target.pageId}${step.target.sectionId ? `:${step.target.sectionId}` : ""}${step.target.blockId ? `:${step.target.blockId}` : ""}`,
+        target: formatTarget(step),
         status: stepStatus,
-        result: executedTask?.result,
+        ...(executedTask ? { result: executedTask.result } : {}),
         error: stepError,
       };
     });
@@ -336,7 +354,14 @@ export class EditPlanExecutionService {
 
     return {
       workflowId,
-      status: failed === 0 ? "completed" : (succeeded > 0 ? "partial" : "failed"),
+      status: failed === 0 && skipped === 0
+        ? editPlan.steps.some((step) => Boolean(step.limitation))
+          ? "partial"
+          : "completed"
+        : succeeded > 0
+          ? "partial"
+          : "failed",
+      limitations: editPlan.steps.flatMap((step) => step.limitation ? [step.limitation] : []),
       executedSteps,
       executionMetrics: {
         totalSteps: editPlan.steps.length,
@@ -355,6 +380,7 @@ export class EditPlanExecutionService {
     afterSnapshots: string[],
   ): Promise<{
     visualComparison: {
+      status: "not_run";
       passed: boolean;
       screenshotsCompared: number;
       differences: Array<{ element: string; difference: string }>;
@@ -366,16 +392,27 @@ export class EditPlanExecutionService {
       websiteId,
     });
 
+    void beforeSnapshots;
+    void afterSnapshots;
     return {
       visualComparison: {
-        passed: true,
-        screenshotsCompared: Math.min(beforeSnapshots.length, afterSnapshots.length),
-        differences: [],
+        status: "not_run",
+        passed: false,
+        screenshotsCompared: 0,
+        differences: [{
+          element: "Visual comparison",
+          difference: "No screenshot comparison implementation is configured.",
+        }],
       },
-      functionalChecks: [
-        { check: "Page loads without errors", passed: true, details: "No console errors detected" },
-        { check: "Navigation functional", passed: true, details: "All nav links respond" },
-      ],
+      functionalChecks: [{
+        check: "Visual QA",
+        passed: false,
+        details: "No visual or functional checks were executed.",
+      }],
     };
   }
+}
+
+function formatTarget(step: EditPlanStep): string {
+  return `${step.target.pageId}${step.target.sectionId ? `:${step.target.sectionId}` : ""}${step.target.blockId ? `:${step.target.blockId}` : ""}`;
 }

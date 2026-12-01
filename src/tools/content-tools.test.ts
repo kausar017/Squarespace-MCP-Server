@@ -107,6 +107,69 @@ test("validates the exact Home-page target without creating a backup or editing 
   assert.equal(pageReads, 2);
 });
 
+test("addTextSection starts the content editor on the resolved Home URL, not Website Settings", async () => {
+  let openedUrl = "";
+  const service = new SquarespaceContentService(
+    {
+      getWebsite() {
+        return confirmedWebsite;
+      },
+      async openWebsiteUrl(_websiteId: string, url: string) {
+        openedUrl = url;
+        throw new Error("STOP_AFTER_NAVIGATION_PROBE");
+      },
+      async getCurrentPage() {
+        throw new Error("Navigation probe must stop before page access.");
+      },
+    },
+    {
+      async getPageDetails() {
+        return homePage;
+      },
+      async inspectPageSections() {
+        throw new Error("Navigation probe must stop before inspection.");
+      },
+      async savePageChanges() {
+        throw new Error("Navigation probe must stop before saving.");
+      },
+    },
+    {
+      async createPageSnapshot() {
+        return { snapshotId: "snapshot-1" } as never;
+      },
+      async verifyFreshSnapshot() {
+        return {
+          createdAt: new Date().toISOString(),
+          snapshotId: "11111111-1111-4111-8111-111111111111",
+          website: confirmedWebsite,
+          page: homePage,
+          pageUrl: homePage.url,
+          sections: [],
+          screenshots: [{
+            id: "22222222-2222-4222-8222-222222222222",
+            snapshotId: "11111111-1111-4111-8111-111111111111",
+            websiteId: confirmedWebsite.id,
+            pageId: homePage.id,
+            pageName: homePage.name,
+            sectionId: null,
+            kind: "full_page",
+            status: "captured",
+            path: "fixture.png",
+          }],
+        } as never;
+      },
+    },
+    createApprovalGuard(),
+  );
+  const authorization = await service.requestTextSectionApproval(input);
+  await assert.rejects(
+    service.addTextSection(input, undefined, authorization),
+    /STOP_AFTER_NAVIGATION_PROBE/,
+  );
+  assert.equal(openedUrl, "https://cobalt-spinach-eeah.squarespace.com/");
+  assert.equal(openedUrl.includes("/config/"), false);
+});
+
 test("confirmed: true and legacy confirm_potentially_live_save cannot authorize a mutation", async () => {
   let browserCalls = 0;
   let pageCalls = 0;

@@ -112,7 +112,7 @@ test("generateEditPlan creates plan for edit_text operation", () => {
   assert.ok(plan.requiredApprovals.some((a) => a.scope === "content.save"));
 });
 
-test("generateEditPlan creates plan for edit_button operation", () => {
+test("generateEditPlan marks Button editing unsupported until its editor is verified", () => {
   const understanding = createMockUnderstanding();
   const targetResolution = createMockTargetResolution({
     primaryTarget: {
@@ -127,7 +127,9 @@ test("generateEditPlan creates plan for edit_button operation", () => {
   assert.strictEqual(plan.steps.length, 1);
   assert.strictEqual(plan.steps[0].action, "edit_button");
   assert.strictEqual(plan.steps[0].target.blockId, "block-cta");
-  assert.ok(plan.steps[0].supported);
+  assert.equal(plan.steps[0].supported, false);
+  assert.match(plan.steps[0].limitation ?? "", /not connected to a verified/);
+  assert.equal(plan.requiredApprovals.length, 0);
 });
 
 test("generateEditPlan creates plan for create_section operation", () => {
@@ -151,7 +153,7 @@ test("generateEditPlan creates plan for create_section operation", () => {
   assert.ok(plan.steps[0].supported);
 });
 
-test("generateEditPlan creates plan for style_section operation", () => {
+test("generateEditPlan marks section styling unsupported until theme controls are verified", () => {
   const understanding = createMockUnderstanding();
   const targetResolution = createMockTargetResolution({
     primaryTarget: {
@@ -172,8 +174,8 @@ test("generateEditPlan creates plan for style_section operation", () => {
 
   assert.strictEqual(plan.steps.length, 1);
   assert.strictEqual(plan.steps[0].action, "style_section");
-  assert.ok(plan.steps[0].supported);
-  assert.ok(plan.steps[0].limitation?.includes("theme presets"));
+  assert.equal(plan.steps[0].supported, false);
+  assert.match(plan.steps[0].limitation ?? "", /not connected to a verified/);
 });
 
 test("generateEditPlan reports unsupported operations", () => {

@@ -116,6 +116,9 @@ test("declares only verified Squarespace operations and reflects commerce availa
   assert.equal(capabilities.get("inspect_pages")?.toolName, "list_pages");
   assert.equal(capabilities.get("inspect_products")?.supported, false);
   assert.equal(capabilities.get("add_text_section")?.approvalRequired, true);
+  for (const action of ["create_section", "edit_button", "style_section", "delete_block", "move_block"] as const) {
+    assert.equal(capabilities.get(action)?.supported, false, `${action} must fail closed until its editor operation is verified.`);
+  }
   assert.equal(capabilities.get("manage_products")?.supported, false);
   assert.equal(capabilities.get("publish_site")?.supported, false);
 });

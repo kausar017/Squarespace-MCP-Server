@@ -28,16 +28,6 @@ const SUPPORTED_EDIT_OPERATIONS = [
     limitations: ["Only native Text blocks are editable", "Code/embed blocks cannot be edited via this tool"],
   },
   {
-    operation: "edit_button",
-    scopes: ["content.block.edit", "content.save"],
-    targets: [
-      { pagePurpose: "homepage" as PagePurpose, sectionPurpose: "hero" as SectionPurpose, blockPurpose: "button_primary" as BlockPurpose },
-      { pagePurpose: "homepage" as PagePurpose, sectionPurpose: "hero" as SectionPurpose, blockPurpose: "button_secondary" as BlockPurpose },
-      { pagePurpose: "homepage" as PagePurpose, sectionPurpose: "cta_banner" as SectionPurpose, blockPurpose: "button_primary" as BlockPurpose },
-    ],
-    limitations: ["Button text and destination can be edited", "Button variant (primary/secondary) is set by section theme"],
-  },
-  {
     operation: "create_section",
     scopes: ["content.section.create", "content.save"],
     targets: [
@@ -55,17 +45,19 @@ const SUPPORTED_EDIT_OPERATIONS = [
     ],
     limitations: ["Only native Text blocks supported", "Max 500 characters per block"],
   },
-  {
-    operation: "style_section",
-    scopes: ["content.section.create", "content.save"],
-    targets: [
-      { pagePurpose: "homepage" as PagePurpose, sectionPurpose: "hero" as SectionPurpose, blockPurpose: "custom" as BlockPurpose },
-    ],
-    limitations: ["Limited to Squarespace section theme presets", "Custom CSS not supported"],
-  },
 ] as const;
 
 const UNSUPPORTED_OPERATIONS = [
+  {
+    operation: "edit_button",
+    reason: "Button editing is not connected to a verified native Squarespace Button Block editor.",
+    workaround: "Edit the button manually in the Squarespace content editor.",
+  },
+  {
+    operation: "style_section",
+    reason: "Section styling is not connected to a verified section theme control.",
+    workaround: "Choose the section theme manually in the Squarespace content editor.",
+  },
   {
     operation: "edit_image",
     reason: "Image block editing (replacement, alt text, cropping) not verified in editor",
@@ -125,16 +117,28 @@ function findMatchingOperation(
       return { operation: "edit_text", supported: true };
     }
     if (target.blockPurpose === "button_primary" || target.blockPurpose === "button_secondary") {
-      return { operation: "edit_button", supported: true };
+      return {
+        operation: "edit_button",
+        supported: false,
+        limitation: "Button editing is not connected to a verified native Squarespace Button Block editor.",
+      };
     }
     if (target.sectionPurpose && !target.blockPurpose) {
-      return { operation: "style_section", supported: true, limitation: "Limited to theme presets" };
+      return {
+        operation: "style_section",
+        supported: false,
+        limitation: "Section styling is not connected to a verified section theme control.",
+      };
     }
   }
 
   if (normalizedIntent.includes("create") || normalizedIntent.includes("add") || normalizedIntent.includes("new")) {
     if (target.sectionPurpose === "hero") {
-      return { operation: "create_section", supported: true };
+      return {
+        operation: "create_section",
+        supported: true,
+        limitation: "Creates a text section using the guarded workflow; it does not create a complete hero with buttons, images, or verified responsive styling.",
+      };
     }
     if (target.blockPurpose === "heading" || target.blockPurpose === "subheading" || target.blockPurpose === "body_text") {
       return { operation: "add_text_block", supported: true };

@@ -21,6 +21,7 @@ import { SquarespaceSettingsPlanningProvider } from "../planning/providers/squar
 import { registerCommerceTools } from "../tools/commerce-tools.js";
 import { registerContentTools } from "../tools/content-tools.js";
 import { registerDesignTools } from "../tools/design-tools.js";
+import { registerEditPlanExecutionTools } from "../tools/edit-plan-execution-tools.js";
 import { registerHeroTools } from "../tools/hero-tools.js";
 import { registerNavigationSeoSettingsTools } from "../tools/navigation-seo-settings-tools.js";
 import { registerPagesTools } from "../tools/pages-tools.js";
@@ -38,7 +39,6 @@ import {
   outputSchema,
   runTool,
 } from "../tools/tool-helpers.js";
-import type { WorkflowAdapter } from "../workflow/workflow-types.js";
 
 export interface McpClientSessionOptions {
   sessionId?: string | undefined;
@@ -129,28 +129,7 @@ export class McpClientSession {
       this.mutationApproval,
     );
 
-    const adapters = new Map<string, WorkflowAdapter>([
-      [
-        "squarespace",
-        new SquarespaceWorkflowAdapter(
-          {
-            browserProvider,
-            pages,
-            design,
-            settings: navigationSeoSettings,
-            backups,
-            content,
-            commerce,
-          },
-          lock,
-        ),
-      ],
-    ]);
-
-const editPlanExecution = new EditPlanExecutionService(this.workflow, adapters);
-
-    // TODO: Register execute_edit_plan tool after fixing schema
-    // this.server.registerTool(...)
+    const editPlanExecution = new EditPlanExecutionService(this.workflow, lock);
 
     // Register all 10 production tool groups onto this session's McpServer
     registerPagesTools(this.server, pages, backups, lock);
@@ -162,6 +141,7 @@ const editPlanExecution = new EditPlanExecutionService(this.workflow, adapters);
     registerSettingsChangePlanningTools(this.server, settingsChangePlanner, lock);
     registerSettingsExecutionTools(this.server, settingsExecution, lock);
     registerWorkflowTools(this.server, this.workflow, lock);
+    registerEditPlanExecutionTools(this.server, editPlanExecution);
     registerHeroTools(this.server);
     registerUnderstandingTools(this.server, browser, pages, design, lock);
   }
