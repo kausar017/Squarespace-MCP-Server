@@ -68,6 +68,7 @@ export class ConnectionRegistry {
   private readonly activeEpochs = new Map<ConnectionId, string>();
   private readonly connectionTimeouts = new Map<ConnectionId, NodeJS.Timeout>();
   private readonly connectionDeadlines = new Map<ConnectionId, number>();
+  private readonly connectionAttempts = new Map<ConnectionId, string>();
   private initialized = false;
   private closed = false;
 
@@ -81,7 +82,12 @@ export class ConnectionRegistry {
     if (!Number.isSafeInteger(this.connectTimeoutMs) || this.connectTimeoutMs <= 0) {
       throw new RangeError("connectTimeoutMs must be a positive safe integer.");
     }
-    for (const adapter of options.adapters ?? []) this.registerAdapter(adapter);
+    for (const adapter of options.adapters ?? []) {
+      if (this.adapters.has(adapter.cms)) {
+        throw new TypeError(`A connection adapter is already registered for '${adapter.cms}'.`);
+      }
+      this.adapters.set(adapter.cms, adapter);
+    }
     this.initialized = writer === undefined;
   }
 
@@ -202,7 +208,9 @@ export class ConnectionRegistry {
       const connecting = await this.transition(connectionId, "connecting");
       const deadline = Date.now() + this.connectTimeoutMs;
       this.connectionDeadlines.set(connectionId, deadline);
-      this.scheduleConnectTimeout(connectionId, this.connectTimeoutMs);
+      const attemptId = randomUUID();
+      this.connectionAttempts.set(connectionId, attemptId);
+      this.scheduleConnectTimeout(connectionId, this.connectTimeoutMs, attemptId);
 
       try {
         await adapter.startLogin(connectionId);
@@ -212,10 +220,15 @@ export class ConnectionRegistry {
         await this.transition(connectionId, "disconnecting");
         try {
           await adapter.cancelLogin(connectionId);
-          return await this.transition(connectionId, "failed");
+          await this.transition(connectionId, "failed");
+          throw operationFailedError("The login context could not be started.");
         } catch {
-          await this.transition(connectionId, "needs_reconnect");
-          throw operationFailedError("The login context could not be started or cleaned up.");
+          const currentStatus = (await this.get(connectionId)).status;
+          if (currentStatus === "disconnecting") {
+            await this.transition(connectionId, "needs_reconnect");
+            throw operationFailedError("The login context could not be started or cleaned up.");
+          }
+          throw operationFailedError("The login context could not be started.");
         }
       }
     });
@@ -246,13 +259,20 @@ export class ConnectionRegistry {
       } catch {
         this.clearConnectTimeout(connectionId);
         this.invalidateEpoch(connectionId);
+        if (canTransition(current.status, "disconnecting")) {
+          await this.transition(connectionId, "disconnecting");
+        }
+        try {
+          await adapter.disconnect(connectionId);
+        } catch {
+          // Keep the connection unavailable and let the sanitized error below
+          // report that cleanup could not be confirmed.
+        }
         await this.transition(connectionId, "needs_reconnect");
         throw operationFailedError("The connection could not be validated.");
       }
 
-      if (validation.status === "pending" && current.status === "connecting") {
-        return current;
-      }
+      if (validation.status === "pending" && current.status === "connecting") return current;
       if (validation.status === "connected") {
         const updated = await this.transition(connectionId, "connected", {
           validatedAt: this.timestamp(),
@@ -266,7 +286,11 @@ export class ConnectionRegistry {
 
       this.clearConnectTimeout(connectionId);
       this.invalidateEpoch(connectionId);
-      if (validation.status === "expired" || validation.status === "disconnected") {
+      if (
+        validation.status === "expired" ||
+        validation.status === "disconnected" ||
+        (validation.status === "pending" && current.status === "connected")
+      ) {
         const status = current.status === "connecting" ? "failed" : "expired";
         const updated = await this.transition(connectionId, status);
         try {
@@ -279,6 +303,15 @@ export class ConnectionRegistry {
         return updated;
       }
 
+      if (canTransition(current.status, "disconnecting")) {
+        await this.transition(connectionId, "disconnecting");
+      }
+      try {
+        await adapter.disconnect(connectionId);
+      } catch {
+        await this.transition(connectionId, "needs_reconnect");
+        throw operationFailedError("The uncertain login context could not be closed safely.");
+      }
       await this.transition(connectionId, "needs_reconnect");
       throw operationFailedError("The authentication state could not be established.");
     });
@@ -488,10 +521,17 @@ export class ConnectionRegistry {
     }
   }
 
-  private scheduleConnectTimeout(connectionId: ConnectionId, timeoutMs: number): void {
-    this.clearConnectTimeout(connectionId);
+  private scheduleConnectTimeout(
+    connectionId: ConnectionId,
+    timeoutMs: number,
+    attemptId: string,
+  ): void {
+    const previousTimer = this.connectionTimeouts.get(connectionId);
+    if (previousTimer) clearTimeout(previousTimer);
     const timer = setTimeout(() => {
+      if (this.connectionAttempts.get(connectionId) !== attemptId) return;
       void this.withConnectionLock(connectionId, async () => {
+        if (this.connectionAttempts.get(connectionId) !== attemptId) return;
         const current = await this.get(connectionId);
         if (current.status !== "connecting") return;
         const adapter = this.adapterFor(current.cms);
@@ -511,6 +551,7 @@ export class ConnectionRegistry {
     if (timer) clearTimeout(timer);
     this.connectionTimeouts.delete(connectionId);
     this.connectionDeadlines.delete(connectionId);
+    this.connectionAttempts.delete(connectionId);
   }
 
   private invalidateEpoch(connectionId: ConnectionId): void {

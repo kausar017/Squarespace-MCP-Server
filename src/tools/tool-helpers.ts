@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { SquarespaceBrowserError } from "../browser/browser-errors.js";
 import type { BrowserOperationLock } from "../browser/browser-operation-lock.js";
+import { ConnectionRegistryError } from "../connections/connection-types.js";
 import { logError } from "../utils/logger.js";
 
 export const outputSchema = z.object({ result: z.unknown() });
@@ -32,6 +33,8 @@ export async function runTool(
   } catch (error) {
     const detail = error instanceof SquarespaceBrowserError
       ? { code: error.code, message: error.message }
+      : error instanceof ConnectionRegistryError
+        ? { code: error.code, message: error.message }
       : {
           code: "UNEXPECTED_ERROR",
           message: "The operation failed unexpectedly. Check server diagnostics without exposing credentials.",

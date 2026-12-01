@@ -41,8 +41,8 @@ On macOS or Linux, copy the environment template with:
 cp .env.example .env
 ```
 
-The MCP server uses stdio transport. The browser launches only when a browser
-tool is called, not when the MCP process starts.
+The MCP server uses stdio transport. Browser contexts launch only when a
+browser or connection tool needs them, not simply because the MCP process starts.
 
 ## VS Code MCP registration
 
@@ -123,12 +123,35 @@ must enforce the same exclusive `openWriter()` contract; the registry cannot
 independently verify a custom store's locking semantics.
 
 Connection selection is held per MCP client session and is not restored after a
-process restart. Records that were connecting or connected at shutdown are
-recovered as `needs_reconnect`; persisted metadata does not prove that an
-authentication session is still valid. This is the CMS-independent Phase 1
-foundation only: no Squarespace connection adapter or connection-management
-tools are registered yet, and existing Squarespace browser/profile behavior
-remains unchanged.
+process restart. Records that were connecting, connected, or disconnecting at
+shutdown are recovered as `needs_reconnect`; persisted metadata does not prove
+that an authentication session is still valid. Metadata schema version 1 is
+migrated atomically to version 2. Authentication epochs are process-local and
+are invalidated on cancellation, expiry, disconnect, reconnect, or restart.
+
+The Squarespace adapter adds `list_connections`, `create_connection`,
+`connect_connection`, `validate_connection`, `cancel_connection`,
+`disconnect_connection`, `select_connection`, and
+`clear_connection_selection`. Login is manual: start a connection to open its
+visible browser, complete sign-in there, then explicitly validate. A validated
+session is not independent verification of the Squarespace account principal;
+the current dashboard signals do not provide a reliable principal identity.
+
+The existing configured/default browser profile is adopted as one stable
+legacy connection. Adoption records only its connection ID and a one-way
+profile-location digest; it does not copy, move, or migrate profile contents.
+New connections receive separate profile directories under the user's OS data
+directory. The profile path and browser authentication material are adapter
+private and are not returned by connection tools or ordinary diagnostics.
+Actual browser ownership is enforced by an exclusive profile lease. Stale
+ownership markers are preserved and fail closed; they are never automatically
+deleted.
+
+**Connection selection currently applies only to connection management.**
+Existing website editing, planning, and workflow tools still use the legacy
+browser runtime and do not follow the selected connection. Selecting another
+connection does not retarget those tools; do not use them to edit through a
+non-legacy connection until the later workflow integration milestone.
 
 ## Configuration and credentials
 
@@ -144,7 +167,12 @@ Browser automation should only be used for workflows not available through offic
 
 The browser service launches visible Chromium and keeps its login session in a local persistent profile. The default profile is under the current user's OS data directory. Optionally set `SQUARESPACE_BROWSER_PROFILE_DIR` in the process environment to an absolute directory outside the project. The `.env.example` file is a template; this scaffold does not load `.env` files automatically, so set environment variables in your shell or hosting environment. Treat the profile and screenshots as sensitive: they can contain authenticated website data.
 
-Each stdio MCP process owns its own browser runtime. Do not run stdio browser ownership and the shared HTTP gateway concurrently against the same persistent profile; the profile ownership safeguard is intended to reject a second owner, not to share a browser context between processes.
+Each MCP application process owns its runtime manager. Within that process,
+sessions selecting the same connection share its runtime and serialized
+operation lock; different connections have isolated runtime/profile pairs.
+Do not run stdio browser ownership and the shared HTTP gateway concurrently
+against the same persistent profile; the exclusive profile lease rejects a
+second owner rather than sharing a browser context between processes.
 
 ### Local Streamable HTTP gateway security
 
@@ -156,7 +184,14 @@ Do not expose this gateway through a frontend proxy that forwards privileged cre
 
 ### Browser profile ownership recovery
 
-The browser ownership marker fails closed and is never cleared automatically. If startup reports that a profile is owned or has an uncleared marker, first stop the owning MCP process gracefully through its supported client or service controls. Verify that the owner process and its browser process have exited and that no stdio MCP client or gateway still targets that profile. Only then may an operator remove the adjacent `.mcp-owner` sidecar directory; do not touch files inside the browser profile. If the owner cannot be identified or verified as stopped, leave the marker in place and resolve ownership before retrying.
+The browser ownership marker and `.mcp-owner` lease fail closed and are never
+cleared automatically. If startup reports a profile is owned or has an
+uncleared marker, first stop the owning MCP process gracefully through its
+supported client or service controls. Verify that the owner process and browser
+process have exited and that no MCP client still targets that profile. Only
+then may an operator remove the specific stale ownership marker/sidecar; do
+not touch or delete files inside the browser profile. If the owner cannot be
+identified or verified as stopped, leave the ownership data in place.
 
 Commerce tools use Squarespace's official API, separately from browser authentication. Configure `SQUARESPACE_API_KEY` and `SQUARESPACE_SITE_ID` in the MCP server process environment. The API key must have only the read-only Products, Inventory, Orders, and Discounts permissions needed for the tools you use. `SQUARESPACE_SITE_ID` is the `siteId` returned by `GET /1.0/authorization/website` for that key. Each commerce request verifies that API identity and URL against the selected website from `list_websites`;
 the API key is never accepted as a tool argument or written to logs. Tool calls

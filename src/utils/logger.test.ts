@@ -24,6 +24,7 @@ test("writes sanitized application diagnostics to stderr and leaves stdout untou
       apiKey: "private-api-key",
       customerEmail: "private@example.com",
       text: "private page content",
+      profileDirectory: "C:\\private\\browser-profile",
     });
     logError(
       "safe_failure",
@@ -53,5 +54,6 @@ test("writes sanitized application diagnostics to stderr and leaves stdout untou
     error: { name: "Error", code: "SAFE_FAILURE" },
   });
   assert.equal(stderrChunks.join("").includes("private"), false);
+  assert.equal(stderrChunks.join("").includes("browser-profile"), false);
   assert.equal(stderrChunks.join("").includes("password"), false);
 });

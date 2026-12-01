@@ -13,21 +13,20 @@ export class SharedBrowserRuntime {
   public isShutDown = false;
   public constructedAt = new Date();
   private shutdownPromise: Promise<void> | null = null;
+  private ownershipMarkerToken: string | undefined;
 
   constructor(private readonly options: SharedBrowserRuntimeOptions = {}) {
     this.profileDirectory = resolveProfileDirectory(options.profileDirectory);
     this.browserService = new SquarespaceBrowserService(options);
-    logInfo("shared_browser_runtime_constructed", {
-      profileDirectory: this.profileDirectory,
-    });
+    logInfo("shared_browser_runtime_constructed");
   }
 
   async initialize(): Promise<void> {
     if (this.isShutDown) {
       throw new Error("Cannot initialize a shut down SharedBrowserRuntime.");
     }
-    // Record profile ownership marker
-    await BrowserProfileOwnership.writeMarker(this.profileDirectory);
+    if (this.ownershipMarkerToken) return;
+    this.ownershipMarkerToken = await BrowserProfileOwnership.writeMarker(this.profileDirectory);
   }
 
   async shutdown(): Promise<void> {
@@ -55,11 +54,13 @@ export class SharedBrowserRuntime {
 
     try {
       await this.browserService.close();
-      await BrowserProfileOwnership.removeMarker(this.profileDirectory);
+      await BrowserProfileOwnership.removeMarker(
+        this.profileDirectory,
+        this.ownershipMarkerToken,
+      );
+      this.ownershipMarkerToken = undefined;
       this.isShutDown = true;
-      logInfo("shared_browser_runtime_shutdown_success", {
-        profileDirectory: this.profileDirectory,
-      });
+      logInfo("shared_browser_runtime_shutdown_success");
     } catch (error) {
       // Keep profile ownership marked when shutdown fails.
       throw error;

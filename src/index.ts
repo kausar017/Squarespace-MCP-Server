@@ -1,5 +1,7 @@
 import { pathToFileURL } from "node:url";
+import { dirname, join } from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { BrowserOperationLock } from "./browser/browser-operation-lock.js";
 import { createMcpClientSession, type McpClientSession } from "./runtime/mcp-client-session.js";
 import { SharedBrowserRuntime } from "./runtime/shared-browser-runtime.js";
 import { logError } from "./utils/logger.js";
@@ -9,6 +11,15 @@ import {
   JsonFileConnectionMetadataStore,
 } from "./connections/connection-metadata-store.js";
 import type { ConnectionMetadataStore } from "./connections/connection-types.js";
+import {
+  defaultSquarespaceProfileRoot,
+  SquarespaceConnectionAdapter,
+} from "./adapters/squarespace/squarespace-connection.adapter.js";
+import {
+  JsonLegacyProfileBindingStore,
+  type LegacyProfileBindingStore,
+} from "./adapters/squarespace/legacy-profile-binding-store.js";
+import { SquarespaceConnectionRuntimeManager } from "./adapters/squarespace/squarespace-connection-runtime-manager.js";
 
 export interface StdioFactories {
   createRuntime(): SharedBrowserRuntime;
@@ -17,6 +28,8 @@ export interface StdioFactories {
     runtime: SharedBrowserRuntime,
     transport: StdioServerTransport,
     connectionRegistry?: ConnectionRegistry,
+    squarespaceConnectionAdapter?: SquarespaceConnectionAdapter,
+    operationLock?: BrowserOperationLock,
   ): McpClientSession;
 }
 
@@ -24,6 +37,8 @@ export interface StartStdioOptions {
   factories?: StdioFactories;
   connectionRegistry?: ConnectionRegistry;
   connectionMetadataStore?: ConnectionMetadataStore;
+  squarespaceBindingStore?: LegacyProfileBindingStore;
+  squarespaceProfileRoot?: string;
   installSignalHandlers?: boolean;
   loadEnvFile?: boolean;
 }
@@ -31,11 +46,15 @@ export interface StartStdioOptions {
 const defaultFactories: StdioFactories = {
   createRuntime: () => new SharedBrowserRuntime(),
   createTransport: () => new StdioServerTransport(),
-  createSession: (runtime, transport, connectionRegistry) =>
+  createSession: (runtime, transport, connectionRegistry, squarespaceConnectionAdapter, operationLock) =>
     createMcpClientSession(
       runtime,
       transport,
-      connectionRegistry ? { connectionRegistry } : {},
+      {
+        connectionRegistry,
+        squarespaceConnectionAdapter,
+        operationLock,
+      },
     ),
 };
 
@@ -45,6 +64,7 @@ export async function startStdioServer(options: StartStdioOptions = {}): Promise
   transport: StdioServerTransport;
   session: McpClientSession;
   connectionRegistry: ConnectionRegistry;
+  connectionRuntimeManager?: SquarespaceConnectionRuntimeManager;
   shutdown(): Promise<void>;
 }> {
   if (options.loadEnvFile ?? true) {
@@ -67,16 +87,55 @@ export async function startStdioServer(options: StartStdioOptions = {}): Promise
   let runtime: SharedBrowserRuntime | undefined;
   let transport: StdioServerTransport | undefined;
   let session: McpClientSession | undefined;
+  let connectionRuntimeManager: SquarespaceConnectionRuntimeManager | undefined;
+  let squarespaceConnectionAdapter: SquarespaceConnectionAdapter | undefined;
+  let operationLock: BrowserOperationLock | undefined;
   try {
     runtime = factories.createRuntime();
+    const bindingStore = options.squarespaceBindingStore ??
+      (!options.factories && !options.connectionRegistry && !options.connectionMetadataStore
+        ? new JsonLegacyProfileBindingStore(
+            join(dirname(defaultConnectionMetadataPath()), "squarespace-legacy-profile.json"),
+          )
+        : undefined);
+    if (bindingStore) {
+      operationLock = new BrowserOperationLock();
+      connectionRuntimeManager = new SquarespaceConnectionRuntimeManager({
+        legacyRuntime: runtime,
+        legacyOperationLock: operationLock,
+        profileRoot: options.squarespaceProfileRoot ??
+          defaultSquarespaceProfileRoot(defaultConnectionMetadataPath()),
+      });
+      squarespaceConnectionAdapter = new SquarespaceConnectionAdapter({
+        runtimeManager: connectionRuntimeManager,
+        legacyProfileDirectory: runtime.profileDirectory,
+        bindingStore,
+      });
+      await runtime.initialize();
+      connectionRegistry.registerAdapter(squarespaceConnectionAdapter);
+      await squarespaceConnectionAdapter.adoptLegacyConnection(connectionRegistry);
+    }
     transport = factories.createTransport();
-    session = factories.createSession(runtime, transport, connectionRegistry);
+    session = factories.createSession(
+      runtime,
+      transport,
+      connectionRegistry,
+      squarespaceConnectionAdapter,
+      operationLock,
+    );
     await session.server.connect(transport);
   } catch (startupError) {
     const cleanupErrors: unknown[] = [];
     if (session) {
       try {
         await session.close();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
+    if (connectionRuntimeManager) {
+      try {
+        await connectionRuntimeManager.closeAll();
       } catch (error) {
         cleanupErrors.push(error);
       }
@@ -88,7 +147,7 @@ export async function startStdioServer(options: StartStdioOptions = {}): Promise
         cleanupErrors.push(error);
       }
     }
-    if (ownsConnectionRegistry) {
+    if (cleanupErrors.length === 0 && ownsConnectionRegistry) {
       try {
         await connectionRegistry.close();
       } catch (error) {
@@ -110,10 +169,12 @@ export async function startStdioServer(options: StartStdioOptions = {}): Promise
     throw new Error("Stdio composition did not initialize its required resources.");
   }
   let shutdownPromise: Promise<void> | undefined;
+  const activeConnectionRuntimeManager = connectionRuntimeManager;
   const shutdown = (): Promise<void> => {
     if (!shutdownPromise) {
       const current = Promise.resolve().then(async () => {
         await activeSession.close();
+        await activeConnectionRuntimeManager?.closeAll();
         await activeRuntime.shutdown();
         if (ownsConnectionRegistry) await connectionRegistry.close();
       });
@@ -148,6 +209,9 @@ export async function startStdioServer(options: StartStdioOptions = {}): Promise
     transport: activeTransport,
     session: activeSession,
     connectionRegistry,
+    ...(activeConnectionRuntimeManager
+      ? { connectionRuntimeManager: activeConnectionRuntimeManager }
+      : {}),
     shutdown,
   };
 }
@@ -167,6 +231,8 @@ export {
   type ConnectionMetadataStore,
   type ConnectionMetadataWriter,
   type ConnectionStatus,
+  type ConnectionContext,
+  type ConnectionValidation,
   type ConnectionValidationStatus,
 } from "./connections/connection-types.js";
 

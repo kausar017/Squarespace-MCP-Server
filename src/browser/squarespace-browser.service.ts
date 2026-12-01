@@ -45,7 +45,6 @@ export interface LoginResult {
 }
 
 export interface AuthenticationDiagnostics {
-  profileDirectory: string;
   pageCount: number;
   hostname: string;
   pathname: string;
@@ -188,7 +187,6 @@ export class SquarespaceBrowserService {
     const page = await this.getPage();
     const signals = await this.getAuthenticationSignals(page);
     const diagnostics = {
-      profileDirectory: this.profileDirectory,
       pageCount: this.context?.pages().filter((candidate) => !candidate.isClosed()).length ?? 0,
       url: redactUrl(page.url()),
       title: await page.title(),
@@ -594,12 +592,14 @@ export class SquarespaceBrowserService {
   private async releaseBrowserProfileLease(): Promise<void> {
     if (this.leaseReleasePromise) return this.leaseReleasePromise;
     const release = this.profileLeaseRelease;
-    this.profileLeaseRelease = undefined;
     if (!release) return;
-    this.leaseReleasePromise = release().finally(() => {
+    const releasePromise = release().then(() => {
+      if (this.profileLeaseRelease === release) this.profileLeaseRelease = undefined;
+    }).finally(() => {
       this.leaseReleasePromise = undefined;
     });
-    return this.leaseReleasePromise;
+    this.leaseReleasePromise = releasePromise;
+    return releasePromise;
   }
 
   private async navigate(

@@ -174,15 +174,17 @@ test("service composition restores metadata but never restores a connected sessi
   const store = new JsonFileConnectionMetadataStore(join(directory, "connections.json"));
   const adapter: CmsConnectionAdapter = {
     cms: "squarespace",
-    async connect() {},
-    async validate(): Promise<"connected"> {
-      return "connected";
+    async startLogin() {},
+    async validate() {
+      return { status: "connected", principalVerification: "unavailable" };
     },
+    async cancelLogin() {},
     async disconnect() {},
   };
   const seedRegistry = await ConnectionRegistry.open({ store, adapters: [adapter] });
   const connection = await seedRegistry.create("squarespace");
-  await seedRegistry.connect(connection.id);
+  await seedRegistry.startConnect(connection.id);
+  await seedRegistry.validate(connection.id);
   await seedRegistry.close();
 
   try {

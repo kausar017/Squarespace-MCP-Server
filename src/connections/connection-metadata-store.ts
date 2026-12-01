@@ -21,8 +21,30 @@ const connectionMetadataSchema = z.object({
   lastValidatedAt: z.string().datetime().nullable(),
 }).strict();
 
-const storedMetadataSchema = z.object({
+const legacyConnectionMetadataSchema = z.object({
+  id: z.string().uuid(),
+  cms: z.enum(CMS_IDS),
+  status: z.enum([
+    "created",
+    "connecting",
+    "connected",
+    "expired",
+    "disconnected",
+    "failed",
+    "needs_reconnect",
+  ]),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+  lastValidatedAt: z.string().datetime().nullable(),
+}).strict();
+
+const storedMetadataV1Schema = z.object({
   version: z.literal(1),
+  connections: z.array(legacyConnectionMetadataSchema),
+}).strict();
+
+const storedMetadataV2Schema = z.object({
+  version: z.literal(2),
   connections: z.array(connectionMetadataSchema),
 }).strict();
 
@@ -133,15 +155,23 @@ export class JsonFileConnectionMetadataStore implements ConnectionMetadataStore 
       throw invalidMetadataError();
     }
 
-    const result = storedMetadataSchema.safeParse(parsed);
-    if (!result.success) throw invalidMetadataError();
-    assertUniqueConnectionIds(result.data.connections);
-    return result.data.connections.map((connection) => ({ ...connection }));
+    const current = storedMetadataV2Schema.safeParse(parsed);
+    if (current.success) {
+      assertUniqueConnectionIds(current.data.connections);
+      return current.data.connections.map((connection) => ({ ...connection }));
+    }
+
+    const legacy = storedMetadataV1Schema.safeParse(parsed);
+    if (!legacy.success) throw invalidMetadataError();
+    assertUniqueConnectionIds(legacy.data.connections);
+    const migrated = legacy.data.connections.map((connection) => ({ ...connection }));
+    await this.saveMetadata(migrated);
+    return migrated;
   }
 
   private async saveMetadata(connections: readonly ConnectionMetadata[]): Promise<void> {
-    const result = storedMetadataSchema.safeParse({
-      version: 1,
+    const result = storedMetadataV2Schema.safeParse({
+      version: 2,
       connections,
     });
     if (!result.success) throw invalidMetadataError();

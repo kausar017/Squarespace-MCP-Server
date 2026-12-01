@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { resolve } from "node:path";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -43,6 +42,19 @@ test("MCP server supports stdio handshake, tool discovery, and a local read-only
     assert.ok(tools.some((tool) => tool.name === "get_commerce_capabilities"));
     assert.ok(tools.some((tool) => tool.name === "get_workflow_status"));
     assert.ok(tools.some((tool) => tool.name === "execute_edit_plan"));
+    assert.ok(tools.some((tool) => tool.name === "list_connections"));
+    assert.ok(tools.some((tool) => tool.name === "connect_connection"));
+
+    const connections = await client.callTool({
+      name: "list_connections",
+      arguments: {},
+    });
+    const connectionList = (connections.structuredContent as {
+      result: { connections: Array<{ connectionId: string; status: string }> };
+    }).result.connections;
+    assert.equal(connectionList.length, 1);
+    assert.equal(connectionList[0]?.status, "needs_reconnect");
+    assert.ok(!JSON.stringify(connections).includes(dataDirectory));
 
     const failure = await client.callTool({
       name: "get_workflow_status",

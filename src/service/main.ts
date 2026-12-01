@@ -1,5 +1,5 @@
 ﻿import { fileURLToPath } from "node:url";
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { BrowserOperationLock } from "../browser/browser-operation-lock.js";
 import { BrowserProfileOwnership } from "../browser/browser-profile-ownership.js";
 import { resolveProfileDirectory } from "../browser/browser-security.js";
@@ -16,6 +16,15 @@ import {
   JsonFileConnectionMetadataStore,
 } from "../connections/connection-metadata-store.js";
 import type { ConnectionMetadataStore } from "../connections/connection-types.js";
+import {
+  defaultSquarespaceProfileRoot,
+  SquarespaceConnectionAdapter,
+} from "../adapters/squarespace/squarespace-connection.adapter.js";
+import {
+  JsonLegacyProfileBindingStore,
+  type LegacyProfileBindingStore,
+} from "../adapters/squarespace/legacy-profile-binding-store.js";
+import { SquarespaceConnectionRuntimeManager } from "../adapters/squarespace/squarespace-connection-runtime-manager.js";
 import { StreamableHttpGateway, type StreamableHttpGatewayOptions } from "../http/streamable-http-gateway.js";
 import { logError, logInfo } from "../utils/logger.js";
 
@@ -34,6 +43,8 @@ export interface ServiceOptions {
   operationLock?: BrowserOperationLock | undefined;
   connectionRegistry?: ConnectionRegistry | undefined;
   connectionMetadataStore?: ConnectionMetadataStore | undefined;
+  squarespaceBindingStore?: LegacyProfileBindingStore | undefined;
+  squarespaceProfileRoot?: string | undefined;
 }
 
 export class ServiceLifecycleCoordinator {
@@ -41,6 +52,8 @@ export class ServiceLifecycleCoordinator {
   private runtime: SharedBrowserRuntime | undefined = undefined;
   private gateway: StreamableHttpGateway | undefined = undefined;
   private connectionRegistry: ConnectionRegistry | undefined = undefined;
+  private connectionRuntimeManager: SquarespaceConnectionRuntimeManager | undefined = undefined;
+  private squarespaceConnectionAdapter: SquarespaceConnectionAdapter | undefined = undefined;
   private ownsConnectionRegistry = false;
   private status: ServiceStatus = "unstarted";
   private shutdownPromise: Promise<void> | undefined = undefined;
@@ -65,6 +78,10 @@ export class ServiceLifecycleCoordinator {
 
   getConnectionRegistry(): ConnectionRegistry | undefined {
     return this.connectionRegistry;
+  }
+
+  getConnectionRuntimeManager(): SquarespaceConnectionRuntimeManager | undefined {
+    return this.connectionRuntimeManager;
   }
 
   async start(): Promise<void> {
@@ -112,8 +129,24 @@ export class ServiceLifecycleCoordinator {
       };
 
       const operationLock = this.options.operationLock ?? new BrowserOperationLock();
+      if (this.options.squarespaceBindingStore) {
+        this.connectionRuntimeManager = new SquarespaceConnectionRuntimeManager({
+          legacyRuntime: this.runtime,
+          legacyOperationLock: operationLock,
+          profileRoot: this.options.squarespaceProfileRoot ??
+            defaultSquarespaceProfileRoot(defaultConnectionMetadataPath()),
+        });
+        this.squarespaceConnectionAdapter = new SquarespaceConnectionAdapter({
+          runtimeManager: this.connectionRuntimeManager,
+          legacyProfileDirectory: this.runtime.profileDirectory,
+          bindingStore: this.options.squarespaceBindingStore,
+        });
+        this.connectionRegistry!.registerAdapter(this.squarespaceConnectionAdapter);
+        await this.squarespaceConnectionAdapter.adoptLegacyConnection(this.connectionRegistry!);
+      }
       const sharedRuntime = this.runtime;
       const connectionRegistry = this.connectionRegistry;
+      const connectionAdapter = this.squarespaceConnectionAdapter;
 
       this.gateway = this.options.gatewayFactory
         ? this.options.gatewayFactory(gatewayOptions)
@@ -124,6 +157,7 @@ export class ServiceLifecycleCoordinator {
                 sharedRuntime,
                 operationLock,
                 connectionRegistry,
+                squarespaceConnectionAdapter: connectionAdapter,
               });
             },
           });
@@ -139,6 +173,7 @@ export class ServiceLifecycleCoordinator {
             sharedRuntime,
             operationLock,
             connectionRegistry,
+            squarespaceConnectionAdapter: connectionAdapter,
           });
         });
       }
@@ -151,27 +186,51 @@ export class ServiceLifecycleCoordinator {
         pipeName: this.lease.pipeName,
       });
     } catch (startupError) {
-      if (this.ownsConnectionRegistry && this.connectionRegistry) {
+      const cleanupErrors: unknown[] = [];
+      if (this.gateway && !this.gateway.isStopped) {
+        try {
+          await this.gateway.stop();
+        } catch (cleanupError) {
+          cleanupErrors.push(cleanupError);
+        }
+      }
+      if (this.connectionRuntimeManager) {
+        try {
+          await this.connectionRuntimeManager.closeAll();
+        } catch (cleanupError) {
+          cleanupErrors.push(cleanupError);
+        }
+      }
+      if (this.runtime && !this.runtime.isShutDown) {
+        try {
+          await this.runtime.shutdown();
+        } catch (cleanupError) {
+          cleanupErrors.push(cleanupError);
+        }
+      }
+      if (cleanupErrors.length === 0 && this.ownsConnectionRegistry && this.connectionRegistry) {
         try {
           await this.connectionRegistry.close();
           this.ownsConnectionRegistry = false;
         } catch (cleanupError) {
-          startupError = new AggregateError(
-            [startupError, cleanupError],
-            "Service startup failed and the connection registry could not release its writer ownership.",
-          );
+          cleanupErrors.push(cleanupError);
         }
       }
-      // Startup failed after lease acquisition: release lease cleanly
-      if (this.lease) {
+      if (cleanupErrors.length === 0 && this.lease) {
         try {
           await this.lease.release();
-        } catch {
-          // ignore lease release errors on failed startup
+          this.lease = undefined;
+        } catch (cleanupError) {
+          cleanupErrors.push(cleanupError);
         }
-        this.lease = undefined;
       }
-      this.status = "stopped";
+      this.status = cleanupErrors.length === 0 ? "stopped" : "shutdown_failed";
+      if (cleanupErrors.length > 0) {
+        throw new AggregateError(
+          [startupError, ...cleanupErrors],
+          "Service startup failed and cleanup could not safely release all ownership.",
+        );
+      }
       throw startupError;
     }
   }
@@ -197,7 +256,11 @@ export class ServiceLifecycleCoordinator {
           await this.gateway.stop();
         }
 
-        // 2. Browser runtime shutdown: close browser, remove profile marker
+        if (this.connectionRuntimeManager) {
+          await this.connectionRuntimeManager.closeAll();
+        }
+
+        // 2. Browser runtime shutdown: close the legacy browser and remove its marker.
         if (this.runtime && !this.runtime.isShutDown) {
           await this.runtime.shutdown();
         }
@@ -255,13 +318,25 @@ export interface ProductionServiceOptions extends ServiceOptions {
 export async function createProductionService(
   options: ProductionServiceOptions = {},
 ): Promise<ServiceLifecycleCoordinator> {
+  const defaultMetadataPath = defaultConnectionMetadataPath();
+  const useDefaultStore = !options.connectionRegistry && !options.connectionMetadataStore;
   const defaultMetadataStore =
-    options.connectionRegistry || options.connectionMetadataStore
+    !useDefaultStore
       ? {}
-      : { connectionMetadataStore: new JsonFileConnectionMetadataStore(defaultConnectionMetadataPath()) };
+      : { connectionMetadataStore: new JsonFileConnectionMetadataStore(defaultMetadataPath) };
+  const defaultBindingStore = useDefaultStore && !options.squarespaceBindingStore
+    ? {
+        squarespaceBindingStore: new JsonLegacyProfileBindingStore(
+          join(dirname(defaultMetadataPath), "squarespace-legacy-profile.json"),
+        ),
+      }
+    : {};
   const coordinator = new ServiceLifecycleCoordinator({
     ...options,
     ...defaultMetadataStore,
+    ...defaultBindingStore,
+    squarespaceProfileRoot: options.squarespaceProfileRoot ??
+      defaultSquarespaceProfileRoot(defaultMetadataPath),
     // Production requires real native ownership - no silent fallback
     ownershipProvider: options.ownershipProvider ?? new NativeWindowsInstanceOwnershipProvider(),
   });

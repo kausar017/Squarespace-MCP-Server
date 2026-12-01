@@ -35,9 +35,38 @@ test("file metadata store uses versioned atomic JSON persistence", async () => {
     registry = await ConnectionRegistry.open({ store });
     const connection = await registry.create("squarespace");
     const contents = JSON.parse(await readFile(filePath, "utf8"));
-    assert.equal(contents.version, 1);
+    assert.equal(contents.version, 2);
     assert.equal(contents.connections[0].id, connection.id);
     assert.deepEqual(await registry.list(), [connection]);
+  } finally {
+    if (registry) await registry.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("file metadata store migrates version 1 records and recovers active sessions safely", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "connection-metadata-v1-"));
+  const filePath = join(directory, "connections.json");
+  const timestamp = new Date().toISOString();
+  const connection = {
+    id: randomUUID(),
+    cms: "squarespace",
+    status: "connected",
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    lastValidatedAt: timestamp,
+  };
+  let registry: ConnectionRegistry | undefined;
+
+  try {
+    await writeFile(filePath, JSON.stringify({ version: 1, connections: [connection] }));
+    registry = await ConnectionRegistry.open({
+      store: new JsonFileConnectionMetadataStore(filePath),
+    });
+    assert.equal((await registry.get(connection.id)).status, "needs_reconnect");
+    const migrated = JSON.parse(await readFile(filePath, "utf8"));
+    assert.equal(migrated.version, 2);
+    assert.equal(migrated.connections[0].status, "needs_reconnect");
   } finally {
     if (registry) await registry.close();
     await rm(directory, { recursive: true, force: true });

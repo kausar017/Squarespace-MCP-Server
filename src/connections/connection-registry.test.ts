@@ -20,21 +20,34 @@ class TestConnectionAdapter implements CmsConnectionAdapter {
   readonly sessionSecret = "test-cookie-secret";
   readonly profilePath = "C:\\private\\browser-profile";
   readonly states = new Map<ConnectionId, ConnectionValidationStatus>();
-  failConnect = false;
+  failStart = false;
+  failValidation = false;
+  failCancel = false;
   failDisconnect = false;
-  connectCalls = 0;
+  cancelCalls = 0;
+  disconnectCalls = 0;
 
-  async connect(connectionId: ConnectionId): Promise<void> {
-    this.connectCalls += 1;
-    if (this.failConnect) throw new Error(this.sessionSecret);
-    this.states.set(connectionId, "connected");
+  async startLogin(connectionId: ConnectionId): Promise<void> {
+    if (this.failStart) throw new Error(this.sessionSecret);
+    this.states.set(connectionId, "pending");
   }
 
-  async validate(connectionId: ConnectionId): Promise<ConnectionValidationStatus> {
-    return this.states.get(connectionId) ?? "disconnected";
+  async validate(connectionId: ConnectionId) {
+    if (this.failValidation) throw new Error(this.sessionSecret);
+    return {
+      status: this.states.get(connectionId) ?? "pending",
+      principalVerification: "unavailable" as const,
+    };
+  }
+
+  async cancelLogin(connectionId: ConnectionId): Promise<void> {
+    this.cancelCalls += 1;
+    if (this.failCancel) throw new Error(this.profilePath);
+    this.states.set(connectionId, "disconnected");
   }
 
   async disconnect(connectionId: ConnectionId): Promise<void> {
+    this.disconnectCalls += 1;
     if (this.failDisconnect) throw new Error(this.profilePath);
     this.states.set(connectionId, "disconnected");
   }
@@ -45,7 +58,18 @@ function isRegistryError(code: ConnectionRegistryError["code"]) {
     error instanceof ConnectionRegistryError && error.code === code;
 }
 
-test("connection lifecycle persists safe states and rejects invalid selection", async () => {
+async function connectAndValidate(
+  registry: ConnectionRegistry,
+  adapter: TestConnectionAdapter,
+  connectionId: ConnectionId,
+) {
+  const connecting = await registry.startConnect(connectionId);
+  assert.equal(connecting.status, "connecting");
+  adapter.states.set(connectionId, "connected");
+  return registry.validate(connectionId);
+}
+
+test("manual login stays connecting until explicit validation and supports reconnect", async () => {
   const adapter = new TestConnectionAdapter();
   const registry = ConnectionRegistry.inMemory({ adapters: [adapter] });
   const selection = new ConnectionSelection(registry);
@@ -54,34 +78,39 @@ test("connection lifecycle persists safe states and rejects invalid selection", 
   assert.equal(created.status, "created");
   await assert.rejects(selection.resolve(), isRegistryError("CONNECTION_REQUIRED"));
   await assert.rejects(selection.select(created.id), isRegistryError("CONNECTION_REQUIRED"));
-  await assert.rejects(
-    registry.validate(created.id),
-    isRegistryError("CONNECTION_REQUIRED"),
-  );
+  await assert.rejects(registry.validate(created.id), isRegistryError("CONNECTION_REQUIRED"));
 
-  const connected = await registry.connect(created.id);
+  assert.equal((await registry.startConnect(created.id)).status, "connecting");
+  assert.equal((await registry.validate(created.id)).status, "connecting");
+  await assert.rejects(selection.select(created.id), isRegistryError("CONNECTION_CONNECTING"));
+
+  adapter.states.set(created.id, "connected");
+  const connected = await registry.validate(created.id);
   assert.equal(connected.status, "connected");
   assert.ok(connected.lastValidatedAt);
   assert.equal((await selection.select(created.id)).id, created.id);
-  assert.equal((await selection.resolve()).id, created.id);
+  const firstContext = await selection.capture();
 
   adapter.states.set(created.id, "expired");
-  const expired = await registry.validate(created.id);
-  assert.equal(expired.status, "expired");
+  assert.equal((await registry.validate(created.id)).status, "expired");
   await assert.rejects(selection.resolve(), isRegistryError("CONNECTION_EXPIRED"));
 
-  assert.equal((await registry.connect(created.id)).status, "connected");
+  await connectAndValidate(registry, adapter, created.id);
+  const secondContext = await registry.getContext(created.id);
+  assert.notEqual(firstContext.epoch, secondContext.epoch);
+  await assert.rejects(selection.capture(), isRegistryError("CONNECTION_CONTEXT_STALE"));
+
   assert.equal((await registry.disconnect(created.id)).status, "disconnected");
-  await assert.rejects(selection.resolve(), isRegistryError("CONNECTION_DISCONNECTED"));
+  await assert.rejects(registry.getContext(created.id), isRegistryError("CONNECTION_DISCONNECTED"));
 });
 
-test("connection resolution rejects missing, stale, and ambiguous selections without fallback", async () => {
+test("selection rejects missing, stale, and ambiguous contexts without fallback", async () => {
   const adapter = new TestConnectionAdapter();
   const registry = ConnectionRegistry.inMemory({ adapters: [adapter] });
   const first = await registry.create("squarespace");
   const second = await registry.create("squarespace");
-  await registry.connect(first.id);
-  await registry.connect(second.id);
+  await connectAndValidate(registry, adapter, first.id);
+  await connectAndValidate(registry, adapter, second.id);
 
   const selection = new ConnectionSelection(registry);
   await assert.rejects(selection.resolve(), isRegistryError("CONNECTION_AMBIGUOUS"));
@@ -102,33 +131,33 @@ test("connection resolution rejects missing, stale, and ambiguous selections wit
   assert.equal(selection.selectedId, undefined);
 });
 
-test("legacy single-connection resolution pins the session and prevents account switching", async () => {
+test("legacy single-connection resolution pins an epoch and never silently switches accounts", async () => {
   const adapter = new TestConnectionAdapter();
   const registry = ConnectionRegistry.inMemory({ adapters: [adapter] });
   const first = await registry.create("squarespace");
   const second = await registry.create("squarespace");
-  await registry.connect(first.id);
+  await connectAndValidate(registry, adapter, first.id);
 
   const selection = new ConnectionSelection(registry);
   assert.equal((await selection.resolve()).id, first.id);
-  assert.equal(selection.selectedId, first.id);
+  const selectedEpoch = (await selection.capture()).epoch;
 
   adapter.states.set(first.id, "expired");
   await registry.validate(first.id);
-  await registry.connect(second.id);
-
+  await connectAndValidate(registry, adapter, second.id);
   await assert.rejects(selection.resolve(), isRegistryError("CONNECTION_EXPIRED"));
   assert.equal(selection.selectedId, first.id);
+  assert.notEqual((await registry.getContext(second.id)).epoch, selectedEpoch);
   assert.equal((await new ConnectionSelection(registry).resolve()).id, second.id);
 });
 
-test("provider failures are sanitized and leave the connection non-usable", async () => {
+test("start failures and failed validation are sanitized and never become usable", async () => {
   const adapter = new TestConnectionAdapter();
-  adapter.failConnect = true;
+  adapter.failStart = true;
   const registry = ConnectionRegistry.inMemory({ adapters: [adapter] });
   const connection = await registry.create("squarespace");
 
-  await assert.rejects(registry.connect(connection.id), (error: unknown) =>
+  await assert.rejects(registry.startConnect(connection.id), (error: unknown) =>
     error instanceof ConnectionRegistryError &&
     error.code === "CONNECTION_OPERATION_FAILED" &&
     !error.message.includes(adapter.sessionSecret) &&
@@ -136,16 +165,43 @@ test("provider failures are sanitized and leave the connection non-usable", asyn
   );
   assert.equal((await registry.get(connection.id)).status, "failed");
   await assert.rejects(
-    registry.requireConnected(connection.id),
+    registry.getContext(connection.id),
     isRegistryError("CONNECTION_FAILED"),
   );
+
+  adapter.failStart = false;
+  await registry.startConnect(connection.id);
+  adapter.failValidation = true;
+  await assert.rejects(registry.validate(connection.id), isRegistryError("CONNECTION_OPERATION_FAILED"));
+  assert.equal((await registry.get(connection.id)).status, "needs_reconnect");
+  assert.ok(adapter.disconnectCalls > 0);
+});
+
+test("login cancellation and timeout close the login context and invalidate it", async () => {
+  const adapter = new TestConnectionAdapter();
+  const registry = ConnectionRegistry.inMemory({
+    adapters: [adapter],
+    connectTimeoutMs: 15,
+  });
+  const cancelled = await registry.create("squarespace");
+  await registry.startConnect(cancelled.id);
+  assert.equal((await registry.cancel(cancelled.id)).status, "cancelled");
+  assert.equal(adapter.cancelCalls, 1);
+  await assert.rejects(registry.getContext(cancelled.id), isRegistryError("CONNECTION_CANCELLED"));
+
+  const timedOut = await registry.create("squarespace");
+  await registry.startConnect(timedOut.id);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal((await registry.get(timedOut.id)).status, "failed");
+  assert.ok(adapter.cancelCalls >= 2);
+  await assert.rejects(registry.getContext(timedOut.id), isRegistryError("CONNECTION_FAILED"));
 });
 
 test("failed disconnect is explicit and does not report a clean disconnect", async () => {
   const adapter = new TestConnectionAdapter();
   const registry = ConnectionRegistry.inMemory({ adapters: [adapter] });
   const connection = await registry.create("squarespace");
-  await registry.connect(connection.id);
+  await connectAndValidate(registry, adapter, connection.id);
   adapter.failDisconnect = true;
 
   await assert.rejects(registry.disconnect(connection.id), (error: unknown) =>
@@ -154,6 +210,7 @@ test("failed disconnect is explicit and does not report a clean disconnect", asy
     !error.message.includes(adapter.profilePath),
   );
   assert.equal((await registry.get(connection.id)).status, "needs_reconnect");
+  await assert.rejects(registry.getContext(connection.id), isRegistryError("CONNECTION_RECONNECT_REQUIRED"));
 });
 
 test("connection metadata survives restart without restoring an authenticated state or secrets", async () => {
@@ -166,7 +223,7 @@ test("connection metadata survives restart without restoring an authenticated st
   try {
     firstRegistry = await ConnectionRegistry.open({ store, adapters: [adapter] });
     const connection = await firstRegistry.create("squarespace");
-    await firstRegistry.connect(connection.id);
+    await connectAndValidate(firstRegistry, adapter, connection.id);
 
     const persistedText = await readFile(filePath, "utf8");
     assert.ok(!persistedText.includes(adapter.sessionSecret));
@@ -180,6 +237,7 @@ test("connection metadata survives restart without restoring an authenticated st
       "updatedAt",
     ]);
 
+    const previousEpoch = (await firstRegistry.getContext(connection.id)).epoch;
     await firstRegistry.close();
     restartedRegistry = await ConnectionRegistry.open({ store, adapters: [adapter] });
     const restored = await restartedRegistry.get(connection.id);
@@ -189,8 +247,8 @@ test("connection metadata survives restart without restoring an authenticated st
       isRegistryError("CONNECTION_RECONNECT_REQUIRED"),
     );
 
-    const reconnected = await restartedRegistry.connect(connection.id);
-    assert.equal(reconnected.status, "connected");
+    await connectAndValidate(restartedRegistry, adapter, connection.id);
+    assert.notEqual((await restartedRegistry.getContext(connection.id)).epoch, previousEpoch);
   } finally {
     if (restartedRegistry) await restartedRegistry.close();
     if (firstRegistry) await firstRegistry.close();
@@ -216,7 +274,7 @@ test("metadata persistence serializes concurrent creates and fails closed on mal
     await registry.close();
 
     await writeFile(filePath, JSON.stringify({
-      version: 1,
+      version: 2,
       connections: [{
         ...created[0],
         credential: "must-not-load",
@@ -237,11 +295,24 @@ test("metadata persistence serializes concurrent creates and fails closed on mal
   }
 });
 
-test("unavailable adapters do not create a false connected state", async () => {
+test("adapter-owned legacy ID can be ensured idempotently without changing its CMS", async () => {
+  const registry = ConnectionRegistry.inMemory();
+  const id = "e8f32877-caf6-45a6-9147-b07842c6a93c";
+  const first = await registry.ensure("squarespace", id);
+  const second = await registry.ensure("squarespace", id);
+  assert.equal(first.id, second.id);
+  assert.equal(first.status, "needs_reconnect");
+  await assert.rejects(
+    registry.ensure("wordpress", id),
+    isRegistryError("CONNECTION_METADATA_INVALID"),
+  );
+});
+
+test("unavailable adapters do not create a false connecting state", async () => {
   const registry = ConnectionRegistry.inMemory();
   const connection = await registry.create("squarespace");
   await assert.rejects(
-    registry.connect(connection.id),
+    registry.startConnect(connection.id),
     isRegistryError("CONNECTION_ADAPTER_UNAVAILABLE"),
   );
   assert.equal((await registry.get(connection.id)).status, "created");

@@ -2,6 +2,7 @@
 import { readFile, unlink, writeFile, mkdir, realpath, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import { resolve } from "node:path";
+import { randomUUID } from "node:crypto";
 import { SquarespaceBrowserError } from "./browser-errors.js";
 
 export const PROFILE_OWNERSHIP_MARKER_FILE = "browser-profile.owner.json";
@@ -10,6 +11,7 @@ export interface BrowserProfileMarkerData {
   pid: number;
   acquiredAt: string;
   host: string;
+  token: string;
 }
 
 export class BrowserProfileOwnership {
@@ -41,27 +43,56 @@ export class BrowserProfileOwnership {
     }
   }
 
-  static async writeMarker(profileDirectory: string): Promise<void> {
+  static async writeMarker(profileDirectory: string): Promise<string> {
     await BrowserProfileOwnership.assertProfileAvailable(profileDirectory);
     await mkdir(profileDirectory, { recursive: true, mode: 0o700 });
     const markerPath = BrowserProfileOwnership.getMarkerPath(profileDirectory);
+    const token = randomUUID();
     const data: BrowserProfileMarkerData = {
       pid: process.pid,
       acquiredAt: new Date().toISOString(),
       host: process.env.COMPUTERNAME || "localhost",
+      token,
     };
-    await writeFile(markerPath, JSON.stringify(data, null, 2), "utf8");
+    try {
+      await writeFile(markerPath, JSON.stringify(data, null, 2), {
+        encoding: "utf8",
+        flag: "wx",
+        mode: 0o600,
+      });
+    } catch (error) {
+      if (isAlreadyExistsError(error)) {
+        throw new SquarespaceBrowserError(
+          "BROWSER_PROFILE_IN_USE",
+          "The persistent browser profile is already marked as owned. Stop the owner before retrying; do not remove its marker automatically.",
+        );
+      }
+      throw error;
+    }
+    return token;
   }
 
-  static async removeMarker(profileDirectory: string): Promise<void> {
+  static async removeMarker(profileDirectory: string, token: string | undefined): Promise<void> {
+    if (!token) return;
     const markerPath = BrowserProfileOwnership.getMarkerPath(profileDirectory);
-    if (existsSync(markerPath)) {
-      await unlink(markerPath);
+    let data: BrowserProfileMarkerData;
+    try {
+      data = JSON.parse(await readFile(markerPath, "utf8")) as BrowserProfileMarkerData;
+    } catch {
+      throw new SquarespaceBrowserError(
+        "BROWSER_PROFILE_IN_USE",
+        "Browser profile ownership could not be verified; the marker was preserved.",
+      );
     }
+    if (data.token !== token) {
+      throw new SquarespaceBrowserError(
+        "BROWSER_PROFILE_IN_USE",
+        "Browser profile ownership changed; the marker was preserved.",
+      );
+    }
+    await unlink(markerPath);
   }
 }
-
-import { randomUUID } from "node:crypto";
 
 const processOwners = new Set<string>();
 
@@ -108,16 +139,12 @@ export async function acquireBrowserProfileOwnership(
   let released = false;
   return async () => {
     if (released) return;
+    const owner = JSON.parse(await readFile(ownerFile, "utf8")) as { token?: string };
+    if (owner.token !== ownershipToken) throw profileInUseError();
+    await unlink(ownerFile);
+    await rmdir(lockDirectory);
     released = true;
     processOwners.delete(processKey);
-    try {
-      const owner = JSON.parse(await readFile(ownerFile, "utf8")) as { token?: string };
-      if (owner.token !== ownershipToken) return;
-      await unlink(ownerFile);
-      await rmdir(lockDirectory);
-    } catch {
-      // Never remove a sidecar that cannot be proven to belong to this owner.
-    }
   };
 }
 

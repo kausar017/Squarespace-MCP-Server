@@ -34,6 +34,8 @@ import { SquarespaceWorkflowAdapter } from "../workflow/squarespace-workflow.ada
 import { WebsiteWorkflowService } from "../workflow/website-workflow.service.js";
 import { WebsiteReconnaissanceService } from "../reconnaissance/website-reconnaissance.service.js";
 import { WebsiteUnderstandingService } from "../understanding/website-understanding.service.js";
+import { SquarespaceConnectionAdapter } from "../adapters/squarespace/squarespace-connection.adapter.js";
+import { registerConnectionTools } from "../tools/connection-tools.js";
 import {
   ConnectionRegistry,
   ConnectionSelection,
@@ -49,6 +51,7 @@ export interface McpClientSessionOptions {
   sharedRuntime: SharedBrowserRuntime;
   operationLock: BrowserOperationLock;
   connectionRegistry?: ConnectionRegistry | undefined;
+  squarespaceConnectionAdapter?: SquarespaceConnectionAdapter | undefined;
   serverName?: string | undefined;
   serverVersion?: string | undefined;
 }
@@ -155,6 +158,14 @@ export class McpClientSession {
     registerEditPlanExecutionTools(this.server, editPlanExecution);
     registerHeroTools(this.server);
     registerUnderstandingTools(this.server, browser, pages, design, lock);
+    if (options.squarespaceConnectionAdapter) {
+      registerConnectionTools(
+        this.server,
+        this.connectionRegistry,
+        this.connectionSelection,
+        options.squarespaceConnectionAdapter,
+      );
+    }
   }
 
   async close(): Promise<void> {
@@ -182,6 +193,7 @@ export function createMcpClientSession(
     serverVersion?: string | undefined;
     operationLock?: BrowserOperationLock | undefined;
     connectionRegistry?: ConnectionRegistry | undefined;
+    squarespaceConnectionAdapter?: SquarespaceConnectionAdapter | undefined;
   } = {},
 ): McpClientSession {
   void transport; // transport is bound by the caller via session.server.connect(transport)
@@ -189,6 +201,7 @@ export function createMcpClientSession(
     sharedRuntime: runtime,
     operationLock: options.operationLock ?? new BrowserOperationLock(),
     connectionRegistry: options.connectionRegistry,
+    squarespaceConnectionAdapter: options.squarespaceConnectionAdapter,
     serverName: options.serverName,
     serverVersion: options.serverVersion,
   });

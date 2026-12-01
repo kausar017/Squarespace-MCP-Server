@@ -131,17 +131,20 @@ test("connection selection is isolated per MCP client session", async () => {
 
   const adapter: CmsConnectionAdapter = {
     cms: "squarespace",
-    async connect() {},
-    async validate(): Promise<"connected"> {
-      return "connected";
+    async startLogin() {},
+    async validate() {
+      return { status: "connected", principalVerification: "unavailable" };
     },
+    async cancelLogin() {},
     async disconnect() {},
   };
   const registry = ConnectionRegistry.inMemory({ adapters: [adapter] });
   const connectionA = await registry.create("squarespace");
   const connectionB = await registry.create("squarespace");
-  await registry.connect(connectionA.id);
-  await registry.connect(connectionB.id);
+  await registry.startConnect(connectionA.id);
+  await registry.validate(connectionA.id);
+  await registry.startConnect(connectionB.id);
+  await registry.validate(connectionB.id);
 
   const sessionA = createMcpClientSession(
     runtime,

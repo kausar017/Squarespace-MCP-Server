@@ -81,11 +81,34 @@ function fakePage(url = "about:blank"): Page & { markClosed(): void } {
     isClosed: () => closed,
     markClosed: () => { closed = true; },
     url: () => currentUrl,
+    title: async () => "Fake Squarespace page",
     goto: async (destination: string) => { currentUrl = destination; },
     setDefaultTimeout: () => undefined,
     setDefaultNavigationTimeout: () => undefined,
   } as unknown as Page & { markClosed(): void };
 }
+
+test("authentication diagnostics never expose the browser profile path", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "squarespace-browser-diagnostics-"));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const profileDirectory = join(root, "sensitive-profile-location");
+  const service = new SquarespaceBrowserService({
+    profileDirectory,
+    launchPersistentContext: async () => fakeContext([fakePage("https://login.squarespace.com/")]),
+  });
+  (service as unknown as {
+    getAuthenticationSignals(page: Page): Promise<AuthenticationSignals>;
+  }).getAuthenticationSignals = async () => signals({
+    hostname: "login.squarespace.com",
+    pathname: "/",
+    loginFormVisible: true,
+  });
+
+  const diagnostics = await service.getAuthenticationDiagnostics();
+  assert.equal("profileDirectory" in diagnostics, false);
+  assert.ok(!JSON.stringify(diagnostics).includes(profileDirectory));
+  await service.close();
+});
 
 function fakeContext(initialPages: Array<Page & { markClosed(): void }> = []): BrowserContext & { closeUnexpectedly(): void } {
   const pages: Array<Page & { markClosed(): void }> = [...initialPages];
