@@ -58,13 +58,25 @@ function createAdapter(overrides: Partial<WorkflowAdapter> = {}) {
       }
       return website;
     },
-    execute: async (action, websiteId) => {
+    execute: async (action, websiteId, args) => {
       calls.push({ action, websiteId });
       if (action === "inspect_responsive") {
         return { mobile: { horizontalOverflow: false } };
       }
+      if (action === "add_text_section") {
+        return {
+          success: true,
+          saved: true,
+          verified: true,
+          published: false,
+          text: args.text,
+          backgroundColor: args.background_color ?? "#FFFFFF",
+          textColor: args.text_color ?? "#000000",
+          explicitPublishClicked: false,
+        };
+      }
       if (action === "add_text_block" || action === "edit_text_block") {
-        return { blockId: "native-block-1", saved: true, published: false, verified: true, text: "New copy", sectionId: "section-1" };
+        return { blockId: "native-block-1", saved: true, published: false, verified: true, text: args.text, sectionId: "section-1" };
       }
       return { success: true };
     },
@@ -81,13 +93,43 @@ function capability(
   retrySafe: boolean,
   supported = true,
 ): WorkflowCapability {
+  const approvalScopes = action === "add_text_section"
+    ? ["content.section.create", "content.save"]
+    : action === "add_text_block"
+      ? ["content.block.create", "content.save"]
+      : action === "edit_text_block"
+        ? ["content.block.edit", "content.save"]
+        : action === "create_page"
+          ? ["page.create"]
+          : [];
+  const requiredInputs = action === "add_text_section" || action === "create_page"
+    ? action === "create_page" ? ["text"] : ["page_id", "text"]
+    : action === "add_text_block"
+      ? ["page_id", "section_id", "text"]
+      : action === "edit_text_block"
+        ? ["page_id", "section_id", "block_id", "text"]
+        : action === "inspect_responsive"
+          ? ["page_id"]
+          : [];
   return {
     action,
     supported,
+    status: supported ? "IMPLEMENTED_BUT_UNVERIFIED" : "NOT_IMPLEMENTED",
+    executable: supported,
+    targetType: action === "add_text_block" ? "section" : "page",
+    requiredInputs,
+    mechanism: "browser_ui",
     toolName,
     readOnly,
     approvalRequired,
+    approvalScopes,
     retrySafe,
+    verificationStrategy: action === "add_text_section" || action === "add_text_block" || action === "edit_text_block"
+      ? "content_saved_and_reinspected"
+      : "none",
+    recoveryStrategy: approvalRequired ? "manual_recovery" : "none",
+    liveVerification: "not_live_verified",
+    configurationRequirements: [],
     limitation: supported ? null : "Not supported.",
   };
 }
@@ -163,7 +205,7 @@ test("marks unsupported operations and validates required action arguments", asy
   const service = createService(adapter);
   const result = await service.planWorkflow(planInput([
     { action: "inspect_pages" },
-    { action: "create_page" },
+    { action: "create_page", text: "Projects" },
   ]));
 
   assert.equal(result.tasks[0]!.status, "pending");
@@ -228,9 +270,52 @@ test("requires immutable-plan approval before executing live content changes", a
   assert.equal(executed.status, "completed");
   assert.equal(calls.length, 1);
   assert.equal(executed.executedTasks.length, 1);
-  assert.deepEqual(executed.executedTasks[0]!.result, { success: true });
+  assert.deepEqual(executed.executedTasks[0]!.result, {
+    success: true,
+    saved: true,
+    verified: true,
+    published: false,
+    text: "Kausar Mia",
+    backgroundColor: "#FFFFFF",
+    textColor: "#000000",
+    explicitPublishClicked: false,
+  });
   assert.equal(calls[0]!.action, "add_text_section");
-  assert.equal(service.getQaReport(plan.workflowId).status, "partial");
+  assert.equal(service.getQaReport(plan.workflowId).status, "passed");
+});
+
+test("an unsuccessful content save is reported as failed", async () => {
+  const { adapter } = createAdapter({
+    execute: async () => ({
+      success: true,
+      saved: false,
+      verified: false,
+      published: false,
+    }),
+  });
+  const service = createService(adapter);
+  const plan = await service.planWorkflow(planInput([{
+    action: "add_text_section",
+    page_id: "home",
+    text: "Unsaved content",
+    background_color: "#FFFFFF",
+    text_color: "#000000",
+    confirm_potentially_live_save: true,
+  }]));
+  await service.approveTasks({
+    workflow_id: plan.workflowId,
+    plan_fingerprint: plan.fingerprint,
+    task_ids: [plan.tasks[0]!.id],
+  });
+
+  const result = await service.executeWorkflow({
+    workflow_id: plan.workflowId,
+    max_tasks: 1,
+  });
+
+  assert.equal(result.status, "failed");
+  assert.equal(result.tasks[0]!.status, "failed");
+  assert.match(result.tasks[0]!.error ?? "", /did not satisfy its declared/);
 });
 
 test("workflow approval requests one host decision for the exact bounded task scope", async () => {

@@ -2,6 +2,13 @@ import { z } from "zod";
 import type { ExecutionMetrics } from "../execution/execution-telemetry.js";
 import type { BrowserExecutionContext } from "../browser/browser-execution-context.js";
 import type { MutationAuthorization } from "../approval/mutation-approval.js";
+import type {
+  CapabilityStatus,
+  OperationTargetType,
+  OperationVerificationStrategy,
+  RecoveryStrategy,
+  ExecutionMechanism,
+} from "../capabilities/capability-types.js";
 
 const textListSchema = z.array(z.string().trim().min(1).max(500)).max(50);
 
@@ -48,7 +55,7 @@ export const analyzeRequirementsInputSchema = z.object({
   design_specification: designSpecificationSchema.optional(),
 }).strict();
 
-export const workflowActionSchema = z.enum([
+export const WORKFLOW_ACTIONS = [
   "inspect_pages",
   "inspect_page",
   "inspect_page_sections",
@@ -81,7 +88,9 @@ export const workflowActionSchema = z.enum([
   "add_block",
   "delete_block",
   "move_block",
-]);
+] as const;
+
+export const workflowActionSchema = z.enum(WORKFLOW_ACTIONS);
 
 export const planWebsiteWorkflowInputSchema = z.object({
   cms: z.string().trim().min(1).max(50),
@@ -148,6 +157,13 @@ export const planWebsiteWorkflowInputSchema = z.object({
         code: "custom",
         path: ["product_id"],
         message: "inspect_product requires product_id.",
+      });
+    }
+    if (task.action === "create_page" && !task.text?.trim()) {
+      context.addIssue({
+        code: "custom",
+        path: ["text"],
+        message: "create_page requires an explicit page title.",
       });
     }
     if (task.action === "add_text_section") {
@@ -277,10 +293,20 @@ export type WorkflowStatus =
 export interface WorkflowCapability {
   action: WorkflowAction;
   supported: boolean;
+  status: CapabilityStatus;
+  executable: boolean;
+  targetType: OperationTargetType;
+  requiredInputs: readonly string[];
+  mechanism: ExecutionMechanism;
   toolName: string | null;
   readOnly: boolean;
   approvalRequired: boolean;
+  approvalScopes: readonly string[];
   retrySafe: boolean;
+  verificationStrategy: OperationVerificationStrategy;
+  recoveryStrategy: RecoveryStrategy;
+  liveVerification: "verified" | "not_live_verified" | "not_applicable";
+  configurationRequirements: readonly string[];
   limitation: string | null;
 }
 
@@ -362,6 +388,8 @@ export interface WorkflowTask {
   baseline?: WorkflowTaskBaseline;
   expectedBaselineFingerprint?: string;
   saveVerificationStatus?: "not_required" | "verified" | "not_verified" | "failed";
+  approvalScopes?: readonly string[];
+  verificationStrategy?: OperationVerificationStrategy;
   result?: unknown;
   error?: string;
 }

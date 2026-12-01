@@ -1,4 +1,10 @@
 import type { WebsiteMap, WebsiteMapPage, WebsiteMapSection, WebsiteMapBlock } from "../reconnaissance/reconnaissance-types.js";
+import type {
+  CapabilityStatus,
+  OperationTargetType,
+  OperationVerificationStrategy,
+  RecoveryStrategy,
+} from "../capabilities/capability-types.js";
 
 export type PagePurpose =
   | "homepage"
@@ -129,6 +135,7 @@ export interface TargetCandidate {
   blockId?: string | undefined;
   blockPurpose?: BlockPurpose | undefined;
   blockPurposeConfidence?: number | undefined;
+  blockIsEditable?: boolean | undefined;
   confidence: number;
   evidence: string[];
   reason: string;
@@ -179,12 +186,18 @@ export interface CapabilityReport {
   websiteId: string;
   supportedOperations: Array<{
     operation: string;
+    status: CapabilityStatus;
     scopes: string[];
-    targets: Array<{ pagePurpose: PagePurpose; sectionPurpose: SectionPurpose; blockPurpose: BlockPurpose }>;
+    targetType: OperationTargetType;
+    requiredInputs: string[];
+    verificationStrategy: OperationVerificationStrategy;
+    recoveryStrategy: RecoveryStrategy;
+    liveVerification: "verified" | "not_live_verified" | "not_applicable";
     limitations: string[];
   }>;
   unsupportedOperations: Array<{
     operation: string;
+    status: CapabilityStatus;
     reason: string;
     workaround?: string;
   }>;

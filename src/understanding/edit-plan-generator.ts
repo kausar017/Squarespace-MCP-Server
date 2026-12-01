@@ -1,342 +1,325 @@
 import { randomUUID } from "node:crypto";
+import { capabilityRegistry } from "../capabilities/capability-registry.js";
+import type { CmsId, RegisteredWorkflowOperation } from "../capabilities/capability-types.js";
 import type {
   WebsiteUnderstanding,
   TargetResolutionResult,
   TargetCandidate,
   EditPlan,
   EditPlanStep,
-  PagePurpose,
-  SectionPurpose,
-  BlockPurpose,
   CapabilityReport,
   SemanticSection,
 } from "./semantic-types.js";
 import type { WebsiteMap } from "../reconnaissance/reconnaissance-types.js";
 
-const SUPPORTED_EDIT_OPERATIONS = [
-  {
-    operation: "edit_text",
-    scopes: ["content.block.edit", "content.save"],
-    targets: [
-      { pagePurpose: "homepage" as PagePurpose, sectionPurpose: "hero" as SectionPurpose, blockPurpose: "heading" as BlockPurpose },
-      { pagePurpose: "homepage" as PagePurpose, sectionPurpose: "hero" as SectionPurpose, blockPurpose: "subheading" as BlockPurpose },
-      { pagePurpose: "homepage" as PagePurpose, sectionPurpose: "hero" as SectionPurpose, blockPurpose: "body_text" as BlockPurpose },
-      { pagePurpose: "about" as PagePurpose, sectionPurpose: "text_content" as SectionPurpose, blockPurpose: "body_text" as BlockPurpose },
-      { pagePurpose: "services" as PagePurpose, sectionPurpose: "features" as SectionPurpose, blockPurpose: "heading" as BlockPurpose },
-      { pagePurpose: "contact" as PagePurpose, sectionPurpose: "contact_form" as SectionPurpose, blockPurpose: "form_field" as BlockPurpose },
-    ],
-    limitations: ["Only native Text blocks are editable", "Code/embed blocks cannot be edited via this tool"],
-  },
-  {
-    operation: "create_section",
-    scopes: ["content.section.create", "content.save"],
-    targets: [
-      { pagePurpose: "homepage" as PagePurpose, sectionPurpose: "hero" as SectionPurpose, blockPurpose: "custom" as BlockPurpose },
-    ],
-    limitations: ["Can only add blank sections at bottom of page", "Section theme limited to available presets"],
-  },
-  {
-    operation: "add_text_block",
-    scopes: ["content.block.create", "content.save"],
-    targets: [
-      { pagePurpose: "homepage" as PagePurpose, sectionPurpose: "hero" as SectionPurpose, blockPurpose: "heading" as BlockPurpose },
-      { pagePurpose: "homepage" as PagePurpose, sectionPurpose: "hero" as SectionPurpose, blockPurpose: "subheading" as BlockPurpose },
-      { pagePurpose: "homepage" as PagePurpose, sectionPurpose: "hero" as SectionPurpose, blockPurpose: "body_text" as BlockPurpose },
-    ],
-    limitations: ["Only native Text blocks supported", "Max 500 characters per block"],
-  },
-] as const;
-
-const UNSUPPORTED_OPERATIONS = [
-  {
-    operation: "edit_button",
-    reason: "Button editing is not connected to a verified native Squarespace Button Block editor.",
-    workaround: "Edit the button manually in the Squarespace content editor.",
-  },
-  {
-    operation: "style_section",
-    reason: "Section styling is not connected to a verified section theme control.",
-    workaround: "Choose the section theme manually in the Squarespace content editor.",
-  },
-  {
-    operation: "edit_image",
-    reason: "Image block editing (replacement, alt text, cropping) not verified in editor",
-    workaround: "Delete and re-add image block with new asset",
-  },
-  {
-    operation: "edit_video",
-    reason: "Video block editing not verified in editor",
-    workaround: "Delete and re-add video block with new URL",
-  },
-  {
-    operation: "move_block",
-    reason: "Drag-and-drop block reordering not verified",
-    workaround: "Delete and recreate blocks in desired order",
-  },
-  {
-    operation: "delete_block",
-    reason: "Block deletion not verified; may leave gaps",
-    workaround: "Edit block content to empty or hide section",
-  },
-  {
-    operation: "custom_css",
-    reason: "Custom CSS injection not supported",
-    workaround: "Use Squarespace Design panel for global styles",
-  },
-  {
-    operation: "responsive_layout_edit",
-    reason: "Per-element responsive positioning not verified",
-    workaround: "Use section-level mobile preview only",
-  },
-  {
-    operation: "publish_changes",
-    reason: "Publish requires separate explicit authorization and is not inferred",
-    workaround: "Use content.save scope then manually publish in Squarespace",
-  },
-] as const;
+function isImplemented(contract: RegisteredWorkflowOperation): boolean {
+  return contract.executable &&
+    (contract.status === "IMPLEMENTED_AND_TESTED" ||
+      contract.status === "IMPLEMENTED_BUT_UNVERIFIED");
+}
 
 function estimateBrowserActions(operation: string): number {
   const estimates: Record<string, number> = {
     edit_text: 8,
-    edit_button: 10,
     create_section: 15,
-    add_text_block: 12,
-    style_section: 8,
+    add_block: 12,
   };
-  return estimates[operation] || 10;
+  return estimates[operation] ?? 10;
 }
 
 function findMatchingOperation(
   target: TargetCandidate,
-  intent: string
-): { operation: string; supported: boolean; limitation?: string } | null {
-  const normalizedIntent = intent.toLowerCase();
+  request: string,
+): string | null {
+  const normalized = request.toLowerCase();
+  const wantsEdit = /\b(edit|change|update|modify|revise|rewrite|redesign)\b/.test(normalized);
+  const wantsCreate = /\b(create|add|new|build|make)\b/.test(normalized);
+  const wantsStyle = /\b(style|color|font|appearance|layout)\b/.test(normalized);
 
-  if (normalizedIntent.includes("edit") || normalizedIntent.includes("change") || normalizedIntent.includes("update") || normalizedIntent.includes("redesign") || normalizedIntent.includes("style")) {
-    if (target.blockPurpose === "heading" || target.blockPurpose === "subheading" || target.blockPurpose === "body_text") {
-      return { operation: "edit_text", supported: true };
-    }
+  if (wantsEdit || wantsStyle) {
     if (target.blockPurpose === "button_primary" || target.blockPurpose === "button_secondary") {
-      return {
-        operation: "edit_button",
-        supported: false,
-        limitation: "Button editing is not connected to a verified native Squarespace Button Block editor.",
-      };
+      return "edit_button";
     }
-    if (target.sectionPurpose && !target.blockPurpose) {
-      return {
-        operation: "style_section",
-        supported: false,
-        limitation: "Section styling is not connected to a verified section theme control.",
-      };
+    if (wantsStyle && target.sectionPurpose && !target.blockId) {
+      return "style_section";
     }
-  }
-
-  if (normalizedIntent.includes("create") || normalizedIntent.includes("add") || normalizedIntent.includes("new")) {
-    if (target.sectionPurpose === "hero") {
-      return {
-        operation: "create_section",
-        supported: true,
-        limitation: "Creates a text section using the guarded workflow; it does not create a complete hero with buttons, images, or verified responsive styling.",
-      };
-    }
-    if (target.blockPurpose === "heading" || target.blockPurpose === "subheading" || target.blockPurpose === "body_text") {
-      return { operation: "add_text_block", supported: true };
+    if (
+      target.blockPurpose === "heading" ||
+      target.blockPurpose === "subheading" ||
+      target.blockPurpose === "body_text"
+    ) {
+      return "edit_text";
     }
   }
 
+  if (wantsCreate) {
+    if (/\btext block\b/.test(normalized) && target.sectionId) {
+      return "add_block";
+    }
+    if (target.sectionPurpose === "hero" || /\bsection\b/.test(normalized)) {
+      return "create_section";
+    }
+  }
   return null;
+}
+
+function targetMatchesContract(
+  target: TargetCandidate,
+  contract: RegisteredWorkflowOperation,
+): boolean {
+  switch (contract.targetType) {
+    case "website":
+    case "page":
+      return Boolean(target.pageId);
+    case "home_page":
+      return target.pagePurpose === "homepage";
+    case "section":
+      return Boolean(target.sectionId);
+    case "native_text_block":
+      return Boolean(target.blockId && target.blockIsEditable);
+    case "button_block":
+      return Boolean(
+        target.blockId &&
+        (target.blockPurpose === "button_primary" ||
+          target.blockPurpose === "button_secondary"),
+      );
+    case "image_block":
+      return Boolean(target.blockId && target.blockPurpose === "image");
+    case "block":
+      return Boolean(target.blockId);
+    case "site":
+      return Boolean(target.pageId);
+    case "product":
+    case "inventory":
+    case "order":
+    case "discount":
+      return false;
+  }
+}
+
+function missingTargetInputs(
+  target: TargetCandidate,
+  contract: RegisteredWorkflowOperation,
+  payload: Record<string, unknown>,
+): string[] {
+  return contract.requiredInputs.filter((input) => {
+    if (input === "page_id") return !target.pageId.trim();
+    if (input === "section_id") return !target.sectionId?.trim();
+    if (input === "block_id") return !target.blockId?.trim();
+    if (input === "text") {
+      return typeof payload.text !== "string" || payload.text.trim().length === 0;
+    }
+    return true;
+  });
+}
+
+function buildPayload(
+  operation: string,
+  target: TargetCandidate,
+  request: string,
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    pageId: target.pageId,
+    ...(target.sectionId ? { sectionId: target.sectionId } : {}),
+    ...(target.blockId ? { blockId: target.blockId } : {}),
+  };
+  const text = extractNewText(request);
+  if (text) payload.text = text;
+  if (operation === "edit_button" && text) payload.label = text;
+  if (operation === "style_section") {
+    const theme = extractTheme(request);
+    if (theme) payload.theme = theme;
+  }
+  return payload;
+}
+
+function extractNewText(request: string): string | undefined {
+  const match = request.match(
+    /(?:to|as|with|text|content)\s*[:=]?\s*["']([^"']+)["']/i,
+  );
+  return match?.[1]?.trim() || undefined;
+}
+
+function extractTheme(request: string): string | undefined {
+  const themes = ["light", "dark", "dark-bold", "bright", "bright-inverse", "black"];
+  return themes.find((theme) => request.toLowerCase().includes(theme));
+}
+
+function emptyPlan(
+  understanding: WebsiteUnderstanding,
+  targetResolution: TargetResolutionResult,
+  naturalLanguageRequest: string,
+  warnings: string[],
+  unsupportedOperations: string[] = [],
+): EditPlan {
+  return {
+    planId: randomUUID(),
+    websiteId: understanding.websiteId,
+    naturalLanguageRequest,
+    targetResolution,
+    steps: [],
+    totalEstimatedBrowserActions: 0,
+    requiredApprovals: [],
+    warnings,
+    unsupportedOperations,
+    createdAt: new Date().toISOString(),
+  };
 }
 
 export function generateEditPlan(
   understanding: WebsiteUnderstanding,
   targetResolution: TargetResolutionResult,
-  naturalLanguageRequest: string
+  naturalLanguageRequest: string,
+  cms: CmsId = "squarespace",
 ): EditPlan {
-  const intent = naturalLanguageRequest.toLowerCase();
-  const target = targetResolution.primaryTarget;
-
-  if (!target) {
-    return {
-      planId: randomUUID(),
-      websiteId: understanding.websiteId,
-      naturalLanguageRequest,
+  if (!targetResolution.primaryTarget) {
+    return emptyPlan(
+      understanding,
       targetResolution,
-      steps: [],
-      totalEstimatedBrowserActions: 0,
-      requiredApprovals: [],
-      warnings: ["No target could be resolved from the request"],
-      unsupportedOperations: [],
-      createdAt: new Date().toISOString(),
-    };
+      naturalLanguageRequest,
+      ["No target could be resolved from the request"],
+    );
+  }
+  if (targetResolution.isAmbiguous || targetResolution.requiresClarification) {
+    return emptyPlan(
+      understanding,
+      targetResolution,
+      naturalLanguageRequest,
+      [
+        `Ambiguous target: ${targetResolution.ambiguityReason ?? "clarification is required before execution."}`,
+        "Clarification is required before execution.",
+        ...(targetResolution.clarificationQuestions ?? []),
+      ],
+    );
   }
 
-  const matchingOp = findMatchingOperation(target, intent);
-  const steps: EditPlanStep[] = [];
-  let stepOrder = 1;
-
-  if (matchingOp) {
-    const supportedOp = SUPPORTED_EDIT_OPERATIONS.find((o) => o.operation === matchingOp.operation);
-    const step: EditPlanStep = {
-      id: randomUUID(),
-      order: stepOrder++,
-      action: matchingOp.operation as EditPlanStep["action"],
-      target: {
-        pageId: target.pageId,
-        sectionId: target.sectionId ?? undefined,
-        blockId: target.blockId ?? undefined,
-      },
-      description: `${matchingOp.operation.replace("_", " ")} on ${target.pageName}${target.sectionPurpose ? ` > ${target.sectionPurpose}` : ""}${target.blockPurpose ? ` > ${target.blockPurpose}` : ""}`,
-      payload: buildPayload(matchingOp.operation, target, naturalLanguageRequest),
-      requiredScopes: [...(supportedOp?.scopes || [])],
-      estimatedBrowserActions: estimateBrowserActions(matchingOp.operation),
-      supported: matchingOp.supported,
-      limitation: matchingOp.limitation,
-    };
-    steps.push(step);
+  const target = targetResolution.primaryTarget;
+  const operation = findMatchingOperation(target, naturalLanguageRequest);
+  if (!operation) {
+    return emptyPlan(
+      understanding,
+      targetResolution,
+      naturalLanguageRequest,
+      ["No declared editing operation matches the request and resolved target."],
+      ["Unknown operation for this target"],
+    );
   }
 
-  const totalActions = steps.reduce((sum, s) => sum + s.estimatedBrowserActions, 0);
-  const requiredApprovals = [...new Set(steps.flatMap((s) => s.requiredScopes))].map((scope) => ({
+  const contract = capabilityRegistry.getWorkflowOperation(cms, operation, "editPlanAction");
+  if (!contract) {
+    return emptyPlan(
+      understanding,
+      targetResolution,
+      naturalLanguageRequest,
+      [`No ${cms} capability contract is declared for "${operation}".`],
+      [`${operation}: capability is unknown and cannot be executed`],
+    );
+  }
+
+  const payload = buildPayload(operation, target, naturalLanguageRequest);
+  const missingInputs = missingTargetInputs(target, contract, payload);
+  if (missingInputs.includes("text")) {
+    return emptyPlan(
+      understanding,
+      targetResolution,
+      naturalLanguageRequest,
+      ["Provide the exact text content in quotes before this operation can be planned."],
+      [`${operation}: missing required text content`],
+    );
+  }
+
+  const targetMatches = targetMatchesContract(target, contract);
+  const supported = isImplemented(contract) && targetMatches && missingInputs.length === 0;
+  const limitation = !targetMatches
+    ? `The resolved target is not a ${contract.targetType} supported by this operation.`
+    : missingInputs.length > 0
+      ? `The resolved target is missing required input(s): ${missingInputs.join(", ")}.`
+      : contract.limitations[0] ??
+        (contract.status === "IMPLEMENTED_BUT_UNVERIFIED"
+          ? "Implemented and fixture-tested; live CMS behavior has not been verified."
+          : undefined);
+  const step: EditPlanStep = {
+    id: randomUUID(),
+    order: 1,
+    action: operation as EditPlanStep["action"],
+    target: {
+      pageId: target.pageId,
+      ...(target.sectionId ? { sectionId: target.sectionId } : {}),
+      ...(target.blockId ? { blockId: target.blockId } : {}),
+    },
+    description: `${operation.replaceAll("_", " ")} on ${target.pageName}${target.sectionPurpose ? ` > ${target.sectionPurpose}` : ""}${target.blockPurpose ? ` > ${target.blockPurpose}` : ""}`,
+    payload,
+    requiredScopes: supported ? [...contract.approvalScopes] : [],
+    estimatedBrowserActions: supported ? estimateBrowserActions(operation) : 0,
+    supported,
+    ...(limitation ? { limitation } : {}),
+  };
+  const requiredApprovals = [...new Set(step.requiredScopes)].map((scope) => ({
     scope,
-    description: `Approval required for ${scope.replace(".", " ")}`,
+    description: `Approval required for ${scope.replaceAll(".", " ")}`,
   }));
-
-  const warnings: string[] = [];
-  const unsupportedOps: string[] = [];
-
-  if (targetResolution.isAmbiguous) {
-    warnings.push(`Ambiguous target: ${targetResolution.ambiguityReason}`);
-  }
-  if (targetResolution.requiresClarification) {
-    warnings.push("Clarification recommended before proceeding");
-  }
-  if (!matchingOp) {
-    warnings.push("No supported editing operation matches the request");
-    unsupportedOps.push("Unknown operation for this target");
-  }
-  if (matchingOp && !matchingOp.supported) {
-    unsupportedOps.push(`${matchingOp.operation}: ${matchingOp.limitation}`);
-  }
-
-  for (const unsupported of UNSUPPORTED_OPERATIONS) {
-    if (intent.includes(unsupported.operation.replace("_", " "))) {
-      unsupportedOps.push(`${unsupported.operation}: ${unsupported.reason}`);
-    }
-  }
+  const warnings = contract.liveVerification === "not_live_verified"
+    ? ["The operation is implemented and fixture-tested but has not been verified against a live CMS account."]
+    : [];
+  const unsupportedOperations = supported
+    ? []
+    : [`${operation}: ${limitation ?? "The capability contract does not permit execution."}`];
 
   return {
     planId: randomUUID(),
     websiteId: understanding.websiteId,
     naturalLanguageRequest,
     targetResolution,
-    steps,
-    totalEstimatedBrowserActions: totalActions,
+    steps: [step],
+    totalEstimatedBrowserActions: step.estimatedBrowserActions,
     requiredApprovals,
     warnings,
-    unsupportedOperations: unsupportedOps,
+    unsupportedOperations,
     createdAt: new Date().toISOString(),
   };
 }
 
-function buildPayload(operation: string, target: TargetCandidate, request: string): Record<string, unknown> {
-  const base = {
-    websiteId: target.pageId,
-    pageId: target.pageId,
-    sectionId: target.sectionId,
-    blockId: target.blockId,
-  };
-
-  switch (operation) {
-    case "edit_text":
-      return { ...base, text: extractNewText(request) || "New text content" };
-    case "edit_button":
-      return { ...base, label: extractButtonLabel(request) || "New Label", destination: extractDestination(request) };
-    case "create_section":
-      return { ...base, text: extractSectionText(request) || "New Section", backgroundColor: "#FFFFFF", textColor: "#000000" };
-    case "add_text_block":
-      return { ...base, text: extractNewText(request) || "New Text Block" };
-    case "style_section":
-      return { ...base, theme: extractTheme(request) };
-    default:
-      return base;
-  }
-}
-
-function extractNewText(request: string): string | undefined {
-  const patterns = [
-    /(?:to|with|text)\s+["']([^"']+)["']/i,
-    /(?:to|with|text)\s+([^,.]+)/i,
-  ];
-  for (const pattern of patterns) {
-    const match = request.match(pattern);
-    if (match?.[1]) return match[1].trim();
-  }
-  return undefined;
-}
-
-function extractButtonLabel(request: string): string | undefined {
-  const patterns = [
-    /(?:label|text)\s+["']([^"']+)["']/i,
-    /(?:to|label)\s+([^,.]+)/i,
-  ];
-  for (const pattern of patterns) {
-    const match = request.match(pattern);
-    if (match?.[1]) return match[1].trim();
-  }
-  return undefined;
-}
-
-function extractDestination(request: string): string | undefined {
-  const patterns = [
-    /(?:to|url|link|destination)\s+["']([^"']+)["']/i,
-    /(?:to|url|link|destination)\s+(\S+)/i,
-  ];
-  for (const pattern of patterns) {
-    const match = request.match(pattern);
-    if (match?.[1]) return match[1].trim();
-  }
-  return undefined;
-}
-
-function extractSectionText(request: string): string | undefined {
-  const patterns = [
-    /(?:with|text|content)\s+["']([^"']+)["']/i,
-    /(?:with|text|content)\s+([^,.]+)/i,
-  ];
-  for (const pattern of patterns) {
-    const match = request.match(pattern);
-    if (match?.[1]) return match[1].trim();
-  }
-  return undefined;
-}
-
-function extractTheme(request: string): string | undefined {
-  const themes = ["light", "dark", "dark-bold", "bright", "bright-inverse", "black"];
-  for (const theme of themes) {
-    if (request.toLowerCase().includes(theme)) return theme;
-  }
-  return undefined;
-}
-
-export function generateCapabilityReport(understanding: WebsiteUnderstanding, map: WebsiteMap): CapabilityReport {
-  const editablePages = understanding.pages.filter((p) => p.type === "page" && p.url).length;
-  const editableSections = understanding.pages.flatMap((p) => p.sections as SemanticSection[]).filter((s) => s.layout === "fluid_engine").length;
-  const editableBlocks = understanding.pages.flatMap((p) => (p.sections as SemanticSection[]).flatMap((s) => s.blockPurposes)).filter((b) => b.isEditable).length;
+export function generateCapabilityReport(
+  understanding: WebsiteUnderstanding,
+  _map: WebsiteMap,
+  cms: CmsId = "squarespace",
+): CapabilityReport {
+  const editablePages = understanding.pages.filter((page) =>
+    page.type === "page" && page.url).length;
+  const sections = understanding.pages.flatMap((page) =>
+    page.sections as SemanticSection[]);
+  const editableSections = sections.filter((section) =>
+    section.layout === "fluid_engine").length;
+  const editableBlocks = sections.flatMap((section) => section.blockPurposes)
+    .filter((block) => block.isEditable).length;
+  const editPlanOperations = capabilityRegistry.getWorkflowOperationsForCms(cms)
+    .filter((operation) => operation.editPlanAction !== undefined);
+  const supportedOperations = editPlanOperations
+    .filter(isImplemented)
+    .map((operation) => ({
+      operation: operation.editPlanAction!,
+      status: operation.status,
+      scopes: [...operation.approvalScopes],
+      targetType: operation.targetType,
+      requiredInputs: [...operation.requiredInputs],
+      verificationStrategy: operation.verificationStrategy,
+      recoveryStrategy: operation.recoveryStrategy,
+      liveVerification: operation.liveVerification,
+      limitations: [...operation.limitations],
+    }));
+  const unsupportedOperations = editPlanOperations
+    .filter((operation) => !isImplemented(operation))
+    .map((operation) => ({
+      operation: operation.editPlanAction!,
+      status: operation.status,
+      reason: operation.limitations[0] ??
+        `Operation status is ${operation.status}; it is not executable.`,
+    }));
 
   return {
     websiteId: understanding.websiteId,
-    supportedOperations: SUPPORTED_EDIT_OPERATIONS.map((op) => ({
-      operation: op.operation,
-      scopes: [...op.scopes],
-      targets: [...op.targets],
-      limitations: [...op.limitations],
-    })),
-    unsupportedOperations: UNSUPPORTED_OPERATIONS.map((op) => ({
-      operation: op.operation,
-      reason: op.reason,
-      workaround: op.workaround,
-    })),
+    supportedOperations,
+    unsupportedOperations,
     editableElements: {
       pages: editablePages,
       sections: editableSections,

@@ -172,7 +172,7 @@ test("unsupported edit-plan actions fail closed before planning or approval", as
   assert.equal(result.workflowId, null);
   assert.equal(result.status, "failed");
   assert.equal(result.executedSteps[0]?.status, "unsupported");
-  assert.match(result.executedSteps[0]?.error ?? "", /not verified/);
+  assert.match(result.executedSteps[0]?.error ?? "", /not connected to a verified/);
 });
 
 test("a denied human approval prevents workflow execution", async () => {

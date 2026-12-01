@@ -8,6 +8,7 @@ export const CAPABILITY_STATUSES = [
   "NOT_IMPLEMENTED",
   "UNSUPPORTED_OR_RESTRICTED",
   "UNKNOWN_NEEDS_INVESTIGATION",
+  "REQUIRES_CONFIGURATION",
 ] as const;
 export type CapabilityStatus = typeof CAPABILITY_STATUSES[number];
 
@@ -34,6 +35,54 @@ export type RecoveryStrategy =
   | "provider_rollback"
   | "manual_recovery";
 
+export type OperationTargetType =
+  | "website"
+  | "home_page"
+  | "page"
+  | "section"
+  | "block"
+  | "button_block"
+  | "image_block"
+  | "site"
+  | "native_text_block"
+  | "product"
+  | "inventory"
+  | "order"
+  | "discount";
+
+export type OperationVerificationStrategy =
+  | "none"
+  | "website_identity"
+  | "page_inspection"
+  | "section_inspection"
+  | "responsive_inspection"
+  | "seo_inspection"
+  | "design_inspection"
+  | "snapshot_created"
+  | "commerce_response"
+  | "content_saved_and_reinspected"
+  | "page_created_and_reinspected";
+
+export interface CapabilityWorkflowOperation {
+  readonly workflowAction?: string;
+  readonly editPlanAction?: string;
+  readonly status: CapabilityStatus;
+  readonly executable: boolean;
+  readonly targetType: OperationTargetType;
+  readonly requiredInputs: readonly string[];
+  readonly toolName: string | null;
+  readonly readOnly: boolean;
+  readonly approvalRequired: boolean;
+  readonly approvalScopes: readonly string[];
+  readonly requiredPermissions: readonly string[];
+  readonly retrySafe: boolean;
+  readonly verificationStrategy: OperationVerificationStrategy;
+  readonly recoveryStrategy: RecoveryStrategy;
+  readonly liveVerification: "verified" | "not_live_verified" | "not_applicable";
+  readonly configurationRequirements: readonly string[];
+  readonly limitations: readonly string[];
+}
+
 export type CapabilityPermissionRequirement =
   | { readonly kind: "required"; readonly permissions: readonly string[] }
   | { readonly kind: "permissionless" }
@@ -56,6 +105,7 @@ export interface CapabilityOperationBinding {
   readonly verificationRequirements: readonly string[];
   readonly recoveryStrategy: RecoveryStrategy;
   readonly limitations: readonly string[];
+  readonly workflowOperations?: readonly CapabilityWorkflowOperation[];
 }
 
 export interface CapabilityEvidence {
@@ -88,11 +138,20 @@ export interface RegisteredCapability {
   readonly evidence: readonly CapabilityEvidence[];
 }
 
+export interface RegisteredWorkflowOperation extends CapabilityWorkflowOperation {
+  readonly cms: CmsId;
+  readonly capabilityId: string;
+  readonly capabilityOperation: CapabilityOperation;
+  readonly mechanism: ExecutionMechanism;
+}
+
 export interface OperationEligibilityContext {
   readonly grantedPermissions?: readonly string[];
   readonly humanApprovalGranted?: boolean;
   readonly policyAuthorized?: boolean;
   readonly verificationCompleted?: boolean;
+  readonly workflowAction?: string;
+  readonly configuredRequirements?: readonly string[];
 }
 
 export interface OperationEligibility {

@@ -35,7 +35,7 @@ test("returns operation-specific status without promoting method-only mutations"
   );
   assert.equal(
     getOperationStatus("squarespace", "website.pages", "create"),
-    "NOT_IMPLEMENTED",
+    "IMPLEMENTED_BUT_UNVERIFIED",
   );
   assert.equal(
     getOperationStatus("squarespace", "website.content", "create"),

@@ -53,10 +53,12 @@ export class McpClientSession {
   public readonly server: McpServer;
   public readonly mutationApproval: MutationApprovalGuard;
   public readonly workflow: WebsiteWorkflowService;
+  public readonly browserOperationLock: BrowserOperationLock;
   public isClosed = false;
 
   constructor(options: McpClientSessionOptions) {
     this.sessionId = options.sessionId ?? randomUUID();
+    this.browserOperationLock = options.operationLock;
     const serverName = options.serverName ?? "squarespace-mcp-server";
     const serverVersion = options.serverVersion ?? "0.1.0";
 
@@ -71,7 +73,7 @@ export class McpClientSession {
     );
 
     const browser = options.sharedRuntime.browserService;
-    const lock = options.operationLock;
+    const lock = this.browserOperationLock;
 
     const pages = new SquarespacePagesService(browser, this.mutationApproval);
     const browserProvider = new PlaywrightBrowserProvider(browser, pages);
@@ -165,12 +167,16 @@ export class McpClientSession {
 export function createMcpClientSession(
   runtime: SharedBrowserRuntime,
   transport: Transport,
-  options: { serverName?: string | undefined; serverVersion?: string | undefined } = {},
+  options: {
+    serverName?: string | undefined;
+    serverVersion?: string | undefined;
+    operationLock?: BrowserOperationLock | undefined;
+  } = {},
 ): McpClientSession {
   void transport; // transport is bound by the caller via session.server.connect(transport)
   return new McpClientSession({
     sharedRuntime: runtime,
-    operationLock: new BrowserOperationLock(),
+    operationLock: options.operationLock ?? new BrowserOperationLock(),
     serverName: options.serverName,
     serverVersion: options.serverVersion,
   });

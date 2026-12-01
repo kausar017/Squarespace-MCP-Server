@@ -12,6 +12,7 @@ export class SharedBrowserRuntime {
   public readonly profileDirectory: string;
   public isShutDown = false;
   public constructedAt = new Date();
+  private shutdownPromise: Promise<void> | null = null;
 
   constructor(private readonly options: SharedBrowserRuntimeOptions = {}) {
     this.profileDirectory = resolveProfileDirectory(options.profileDirectory);
@@ -34,6 +35,20 @@ export class SharedBrowserRuntime {
       return;
     }
 
+    if (this.shutdownPromise) {
+      return this.shutdownPromise;
+    }
+
+    this.shutdownPromise = this.shutdownRuntime();
+    try {
+      await this.shutdownPromise;
+    } catch (error) {
+      this.shutdownPromise = null;
+      throw error;
+    }
+  }
+
+  private async shutdownRuntime(): Promise<void> {
     if (this.options.simulateShutdownFailure) {
       throw new Error("Simulated browser runtime shutdown failure.");
     }
@@ -46,7 +61,7 @@ export class SharedBrowserRuntime {
         profileDirectory: this.profileDirectory,
       });
     } catch (error) {
-      // Do not remove profile marker if shutdown fails
+      // Keep profile ownership marked when shutdown fails.
       throw error;
     }
   }

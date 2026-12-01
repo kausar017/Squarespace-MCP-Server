@@ -4,6 +4,7 @@ import { generateEditPlan, generateCapabilityReport } from "./edit-plan-generato
 import { buildWebsiteUnderstanding } from "./semantic-classifier.js";
 import type { WebsiteMap } from "../reconnaissance/reconnaissance-types.js";
 import type { WebsiteUnderstanding, TargetResolutionResult, TargetCandidate } from "./semantic-types.js";
+import { capabilityRegistry } from "../capabilities/capability-registry.js";
 
 function createMockUnderstanding(): WebsiteUnderstanding {
   const map = createMockWebsiteMap();
@@ -19,6 +20,7 @@ function createMockTargetResolution(overrides: Partial<TargetResolutionResult> =
     sectionPurpose: "hero",
     blockId: "block-heading",
     blockPurpose: "heading",
+    blockIsEditable: true,
     confidence: 0.85,
     evidence: ["root_url", "hero", "heading"],
     reason: 'Page "Home" (homepage, confidence 95%); Section section-hero (hero, confidence 80%); Block block-heading (heading, confidence 85%)',
@@ -98,7 +100,11 @@ test("generateEditPlan creates plan for edit_text operation", () => {
   const understanding = createMockUnderstanding();
   const targetResolution = createMockTargetResolution();
 
-  const plan = generateEditPlan(understanding, targetResolution, "edit the homepage hero heading");
+  const plan = generateEditPlan(
+    understanding,
+    targetResolution,
+    'edit the homepage hero heading to "A sharper headline"',
+  );
 
   assert.strictEqual(plan.steps.length, 1);
   assert.strictEqual(plan.steps[0].action, "edit_text");
@@ -110,6 +116,13 @@ test("generateEditPlan creates plan for edit_text operation", () => {
   assert.ok(plan.requiredApprovals.length > 0);
   assert.ok(plan.requiredApprovals.some((a) => a.scope === "content.block.edit"));
   assert.ok(plan.requiredApprovals.some((a) => a.scope === "content.save"));
+  const contract = capabilityRegistry.getWorkflowOperation(
+    "squarespace",
+    "edit_text",
+    "editPlanAction",
+  );
+  assert.ok(contract);
+  assert.deepEqual(plan.steps[0]!.requiredScopes, contract.approvalScopes);
 });
 
 test("generateEditPlan marks Button editing unsupported until its editor is verified", () => {
@@ -146,7 +159,11 @@ test("generateEditPlan creates plan for create_section operation", () => {
     },
   });
 
-  const plan = generateEditPlan(understanding, targetResolution, "add a new hero section");
+  const plan = generateEditPlan(
+    understanding,
+    targetResolution,
+    'add a new hero section with "Portfolio introduction"',
+  );
 
   assert.strictEqual(plan.steps.length, 1);
   assert.strictEqual(plan.steps[0].action, "create_section");
@@ -242,7 +259,19 @@ test("generateCapabilityReport includes unsupported operations", () => {
   const moveBlockOp = report.unsupportedOperations.find((o) => o.operation === "move_block");
   assert.ok(moveBlockOp);
   assert.ok(moveBlockOp.reason.length > 0);
-  assert.ok(moveBlockOp.workaround?.length);
+  assert.equal(moveBlockOp.status, "UNSUPPORTED_OR_RESTRICTED");
+});
+
+test("generateEditPlan does not invent placeholder content when text is missing", () => {
+  const plan = generateEditPlan(
+    createMockUnderstanding(),
+    createMockTargetResolution(),
+    "edit the homepage hero heading",
+  );
+
+  assert.equal(plan.steps.length, 0);
+  assert.ok(plan.unsupportedOperations.some((operation) => /missing required text/.test(operation)));
+  assert.ok(!JSON.stringify(plan).includes("New Text Block"));
 });
 
 test("generateCapabilityReport counts editable elements", () => {

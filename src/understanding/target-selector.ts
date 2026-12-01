@@ -193,6 +193,7 @@ candidates.push({
           blockId: block.id ?? undefined,
           blockPurpose: block.purpose,
           blockPurposeConfidence: block.purposeConfidence,
+          blockIsEditable: block.isEditable,
           confidence: combinedScore,
           evidence: [...page.purposeEvidence, ...section.purposeEvidence, ...block.purposeEvidence],
           reason: generateCandidateReason(page, section, block, intent || undefined),

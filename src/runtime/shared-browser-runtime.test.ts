@@ -1,129 +1,148 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { BrowserOperationLock } from "../browser/browser-operation-lock.js";
-import { SquarespaceBrowserService } from "../browser/squarespace-browser.service.js";
+import { BrowserProfileOwnership } from "../browser/browser-profile-ownership.js";
 import { createMcpClientSession } from "./mcp-client-session.js";
 import { SharedBrowserRuntime } from "./shared-browser-runtime.js";
 
-test("two independent MCP sessions share one runtime and isolate session state", async () => {
+test("MCP clients share runtime ownership and the configured process lock", async () => {
+  const profileDirectory = await mkdtemp(join(tmpdir(), "shared-runtime-test-"));
+  const runtime = new SharedBrowserRuntime({ profileDirectory });
   let browserCloseCount = 0;
-  const browser = {
-    close: async () => { browserCloseCount += 1; },
-  } as unknown as SquarespaceBrowserService;
-  const runtime = new SharedBrowserRuntime({ browser, operationLock: new BrowserOperationLock() });
+  runtime.browserService.close = async () => {
+    browserCloseCount += 1;
+  };
+  await runtime.initialize();
+
+  const operationLock = new BrowserOperationLock();
   const [transportA, serverTransportA] = InMemoryTransport.createLinkedPair();
   const [transportB, serverTransportB] = InMemoryTransport.createLinkedPair();
-  // Replace the unused constructor transports with the linked pairs used by the clients.
-  const connectedA = createMcpClientSession(runtime, serverTransportA, { serverName: "session-a" });
-  const connectedB = createMcpClientSession(runtime, serverTransportB, { serverName: "session-b" });
+  const sessionA = createMcpClientSession(runtime, serverTransportA, {
+    operationLock,
+    serverName: "session-a",
+  });
+  const sessionB = createMcpClientSession(runtime, serverTransportB, {
+    operationLock,
+    serverName: "session-b",
+  });
   const clientA = new Client({ name: "client-a", version: "1.0.0" });
   const clientB = new Client({ name: "client-b", version: "1.0.0" });
 
   try {
-    await connectedA.server.connect(serverTransportA);
-    await connectedB.server.connect(serverTransportB);
+    await sessionA.server.connect(serverTransportA);
+    await sessionB.server.connect(serverTransportB);
     await clientA.connect(transportA);
     await clientB.connect(transportB);
 
-    assert.notEqual(connectedA.server, connectedB.server);
-    assert.notEqual(connectedA.mutationApproval, connectedB.mutationApproval);
-    assert.notEqual(connectedA.workflow, connectedB.workflow);
-    assert.equal(connectedA.runtime, runtime);
-    assert.equal(connectedB.runtime, runtime);
-    assert.equal(connectedA.browserOperationLock, runtime.operationLock);
-    assert.equal(connectedB.browserOperationLock, runtime.operationLock);
+    assert.notEqual(sessionA.server, sessionB.server);
+    assert.notEqual(sessionA.mutationApproval, sessionB.mutationApproval);
+    assert.notEqual(sessionA.workflow, sessionB.workflow);
+    assert.equal(sessionA.browserOperationLock, operationLock);
+    assert.equal(sessionB.browserOperationLock, operationLock);
+    const markerPath = BrowserProfileOwnership.getMarkerPath(profileDirectory);
+    assert.equal(existsSync(markerPath), true);
 
     const [toolsA, toolsB] = await Promise.all([clientA.listTools(), clientB.listTools()]);
-    assert.deepEqual(toolsA.tools.map((tool) => tool.name), toolsB.tools.map((tool) => tool.name));
+    assert.deepEqual(
+      toolsA.tools.map((tool) => tool.name),
+      toolsB.tools.map((tool) => tool.name),
+    );
     assert.ok(toolsA.tools.some((tool) => tool.name === "list_websites"));
-    assert.ok(toolsA.tools.some((tool) => tool.name === "add_text_section"));
+    assert.ok(toolsA.tools.some((tool) => tool.name === "execute_edit_plan"));
 
     await clientA.close();
-    await connectedA.close();
+    await sessionA.close();
     assert.equal(browserCloseCount, 0);
 
-    const capabilities = await clientB.callTool({ name: "get_commerce_capabilities", arguments: {} });
+    const capabilities = await clientB.callTool({
+      name: "get_commerce_capabilities",
+      arguments: {},
+    });
     assert.notEqual(capabilities.isError, true);
     await clientB.close();
-    await connectedB.close();
+    await sessionB.close();
     assert.equal(browserCloseCount, 0);
 
-    await runtime.shutdown();
-    await runtime.shutdown();
+    await Promise.all([runtime.shutdown(), runtime.shutdown()]);
     assert.equal(browserCloseCount, 1);
-  } finally {
-    await clientA.close().catch(() => undefined);
-    await clientB.close().catch(() => undefined);
-    await connectedA.close().catch(() => undefined);
-    await connectedB.close().catch(() => undefined);
-    await runtime.shutdown();
-  }
-});
-
-test("the process-shared operation lock serializes browser transactions across sessions", async () => {
-  const runtime = new SharedBrowserRuntime({
-    browser: { close: async () => undefined } as unknown as SquarespaceBrowserService,
-  });
-  const sessionA = createMcpClientSession(runtime, InMemoryTransport.createLinkedPair()[1]);
-  const sessionB = createMcpClientSession(runtime, InMemoryTransport.createLinkedPair()[1]);
-  let active = 0;
-  let maximumActive = 0;
-  const run = (session: typeof sessionA) => session.browserOperationLock.runExclusive(async () => {
-    active += 1;
-    maximumActive = Math.max(maximumActive, active);
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    active -= 1;
-  });
-  try {
-    await Promise.all([run(sessionA), run(sessionB)]);
-    assert.equal(maximumActive, 1);
-  } finally {
-    await sessionA.close();
-    await sessionB.close();
-    await runtime.shutdown();
-  }
-});
-
-test("closing one client session leaves another connected session usable", async () => {
-  let browserCloseCount = 0;
-  const runtime = new SharedBrowserRuntime({
-    browser: {
-      close: async () => { browserCloseCount += 1; },
-    } as unknown as SquarespaceBrowserService,
-  });
-  const [clientTransportA, serverTransportA] = InMemoryTransport.createLinkedPair();
-  const [clientTransportB, serverTransportB] = InMemoryTransport.createLinkedPair();
-  const sessionA = createMcpClientSession(runtime, serverTransportA);
-  const sessionB = createMcpClientSession(runtime, serverTransportB);
-  const clientA = new Client({ name: "surviving-client", version: "1.0.0" });
-  const clientB = new Client({ name: "closing-client", version: "1.0.0" });
-  try {
-    await sessionA.server.connect(serverTransportA);
-    await sessionB.server.connect(serverTransportB);
-    await clientA.connect(clientTransportA);
-    await clientB.connect(clientTransportB);
-    await clientB.close();
-    await sessionB.close();
-    const response = await clientA.callTool({ name: "get_commerce_capabilities", arguments: {} });
-    assert.notEqual(response.isError, true);
-    assert.equal(browserCloseCount, 0);
+    assert.equal(existsSync(markerPath), false);
   } finally {
     await clientA.close().catch(() => undefined);
     await clientB.close().catch(() => undefined);
     await sessionA.close().catch(() => undefined);
     await sessionB.close().catch(() => undefined);
-    await runtime.shutdown();
+    if (!runtime.isShutDown) await runtime.shutdown();
+    await rm(profileDirectory, { recursive: true, force: true });
   }
 });
 
-test("runtime shutdown does not require a browser context to have been created", async () => {
-  let closeCount = 0;
-  const browser = {
-    close: async () => { closeCount += 1; },
-  } as unknown as SquarespaceBrowserService;
-  const runtime = new SharedBrowserRuntime({ browser });
-  await Promise.all([runtime.shutdown(), runtime.shutdown()]);
-  assert.equal(closeCount, 1);
+test("browser operations from two MCP sessions serialize on their shared lock", async () => {
+  const profileDirectory = await mkdtemp(join(tmpdir(), "shared-lock-test-"));
+  const runtime = new SharedBrowserRuntime({ profileDirectory });
+  runtime.browserService.close = async () => undefined;
+  const sharedLock = new BrowserOperationLock();
+  const sessionA = createMcpClientSession(
+    runtime,
+    InMemoryTransport.createLinkedPair()[1],
+    { operationLock: sharedLock },
+  );
+  const sessionB = createMcpClientSession(
+    runtime,
+    InMemoryTransport.createLinkedPair()[1],
+    { operationLock: sharedLock },
+  );
+  let active = 0;
+  let maximumActive = 0;
+  const run = (lock: BrowserOperationLock) => lock.runExclusive(async () => {
+    active += 1;
+    maximumActive = Math.max(maximumActive, active);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    active -= 1;
+  });
+
+  try {
+    assert.equal(sessionA.browserOperationLock, sessionB.browserOperationLock);
+    await Promise.all([
+      run(sessionA.browserOperationLock),
+      run(sessionB.browserOperationLock),
+    ]);
+    assert.equal(maximumActive, 1);
+  } finally {
+    await sessionA.close();
+    await sessionB.close();
+    await runtime.shutdown();
+    await rm(profileDirectory, { recursive: true, force: true });
+  }
+});
+
+test("failed shutdown preserves the profile marker and allows a later clean retry", async () => {
+  const profileDirectory = await mkdtemp(join(tmpdir(), "shared-runtime-retry-"));
+  const options = { profileDirectory, simulateShutdownFailure: true };
+  const runtime = new SharedBrowserRuntime(options);
+  runtime.browserService.close = async () => undefined;
+  const markerPath = BrowserProfileOwnership.getMarkerPath(profileDirectory);
+
+  try {
+    await runtime.initialize();
+    await assert.rejects(runtime.shutdown(), /Simulated browser runtime shutdown failure/);
+    assert.equal(runtime.isShutDown, false);
+    assert.equal(existsSync(markerPath), true);
+
+    options.simulateShutdownFailure = false;
+    await runtime.shutdown();
+    assert.equal(runtime.isShutDown, true);
+    assert.equal(existsSync(markerPath), false);
+  } finally {
+    if (!runtime.isShutDown) {
+      options.simulateShutdownFailure = false;
+      await runtime.shutdown();
+    }
+    await rm(profileDirectory, { recursive: true, force: true });
+  }
 });

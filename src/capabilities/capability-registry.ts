@@ -11,6 +11,7 @@ import {
   type OperationEligibility,
   type OperationEligibilityContext,
   type RegisteredCapability,
+  type RegisteredWorkflowOperation,
 } from "./capability-types.js";
 import { squarespaceCapabilityBindings } from "./providers/squarespace.js";
 
@@ -203,6 +204,33 @@ export class CapabilityRegistry {
     return definition ? this.mergeBinding(cms, definition) : undefined;
   }
 
+  getWorkflowOperationsForCms(cms: CmsId): readonly RegisteredWorkflowOperation[] {
+    const operations: RegisteredWorkflowOperation[] = [];
+    for (const capability of this.getCapabilitiesForCms(cms)) {
+      for (const [capabilityOperation, binding] of Object.entries(capability.operations)) {
+        for (const operation of binding?.workflowOperations ?? []) {
+          operations.push({
+            ...operation,
+            cms,
+            capabilityId: capability.id,
+            capabilityOperation: capabilityOperation as CapabilityOperation,
+            mechanism: binding!.mechanism,
+          });
+        }
+      }
+    }
+    return Object.freeze(operations);
+  }
+
+  getWorkflowOperation(
+    cms: CmsId,
+    action: string,
+    kind: "workflowAction" | "editPlanAction",
+  ): RegisteredWorkflowOperation | undefined {
+    return this.getWorkflowOperationsForCms(cms).find((operation) =>
+      operation[kind] === action);
+  }
+
   hasExplicitBinding(cms: CmsId, capabilityId: string): boolean {
     return this.bindings.has(this.key(cms, capabilityId));
   }
@@ -236,34 +264,65 @@ export class CapabilityRegistry {
       return unavailable(`Operation "${operation}" is not defined for capability "${capabilityId}".`);
     }
     const binding = capability.operations[operation]!;
-    if (binding.status !== "IMPLEMENTED_AND_TESTED") {
+    const workflowOperation = context.workflowAction
+      ? binding.workflowOperations?.find((candidate) =>
+        candidate.workflowAction === context.workflowAction)
+      : undefined;
+    if (context.workflowAction && !workflowOperation) {
       return unavailable(
-        `Operation status is ${binding.status}; only IMPLEMENTED_AND_TESTED operations are executable.`,
+        `No declared workflow operation "${context.workflowAction}" exists for ${capabilityId}/${operation}.`,
       );
     }
-    if (binding.toolNames.length === 0) {
+    const status = workflowOperation?.status ?? binding.status;
+    if (
+      status !== "IMPLEMENTED_AND_TESTED" &&
+      status !== "IMPLEMENTED_BUT_UNVERIFIED"
+    ) {
+      return unavailable(
+        `Operation status is ${status}; only implemented operations are executable.`,
+      );
+    }
+    if (workflowOperation && !workflowOperation.executable) {
+      return unavailable("The declared workflow operation is not enabled for execution.");
+    }
+    if (
+      workflowOperation?.configurationRequirements.some((requirement) =>
+        !context.configuredRequirements?.includes(requirement))
+    ) {
+      return unavailable("Additional configuration is required for this operation.");
+    }
+    const toolNames = workflowOperation
+      ? workflowOperation.toolName ? [workflowOperation.toolName] : []
+      : binding.toolNames;
+    if (toolNames.length === 0) {
       return unavailable("No executable tool is registered for this operation.");
     }
     if (binding.mechanism === "unknown") {
       return unavailable("The execution mechanism has not been verified.");
     }
-    if (binding.humanApproval === "unavailable") {
+    if (
+      workflowOperation
+        ? workflowOperation.approvalRequired && workflowOperation.approvalScopes.length === 0
+        : binding.humanApproval === "unavailable"
+    ) {
       return unavailable("The required human approval mechanism is unavailable.");
     }
     if (
-      binding.humanApproval === "required" &&
+      (workflowOperation?.approvalRequired ?? binding.humanApproval === "required") &&
       context.humanApprovalGranted !== true
     ) {
       return unavailable("Explicit human approval is required before execution.");
     }
     if (
+      !workflowOperation &&
       binding.humanApproval === "policy_based" &&
       context.policyAuthorized !== true
     ) {
       return unavailable("A matching authorization policy is required before execution.");
     }
     const grantedPermissions = new Set(context.grantedPermissions ?? []);
-    const missingPermissions = binding.permissions.filter(
+    const requiredPermissions = workflowOperation?.requiredPermissions ?? binding.permissions;
+    const missingPermissions = requiredPermissions.filter(
       (permission) => !grantedPermissions.has(permission),
     );
     if (missingPermissions.length > 0) {

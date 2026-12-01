@@ -4,6 +4,12 @@ import type { EditPlan, EditPlanStep } from "../understanding/semantic-types.js"
 import type { ExecutionMetrics } from "../execution/execution-telemetry.js";
 import type { BrowserOperationLock } from "../browser/browser-operation-lock.js";
 import { logInfo, logError } from "../utils/logger.js";
+import {
+  CMS_IDS,
+  type CmsId,
+  type RegisteredWorkflowOperation,
+} from "../capabilities/capability-types.js";
+import { capabilityRegistry } from "../capabilities/capability-registry.js";
 
 export interface EditPlanExecutionOptions {
   websiteId: string;
@@ -69,17 +75,32 @@ export class EditPlanExecutionService {
       throw new Error("The edit plan website ID does not match the selected website.");
     }
 
-    const supportedActions = new Set(["create_section", "edit_text", "add_block"]);
-    const unsupportedSteps = editPlan.steps.filter(
-      (step) => !step.supported || !supportedActions.has(step.action),
-    );
+    const cms = CMS_IDS.find((candidate) => candidate === options.cms);
+    const contracts = new Map<string, RegisteredWorkflowOperation | undefined>();
+    const contractErrors = new Map<string, string>();
+    for (const step of editPlan.steps) {
+      const contract = cms
+        ? capabilityRegistry.getWorkflowOperation(cms, step.action, "editPlanAction")
+        : undefined;
+      contracts.set(step.id, contract);
+      const error = editPlanStepContractError(step, contract);
+      if (error) contractErrors.set(step.id, error);
+    }
+    const ambiguousTarget = editPlan.targetResolution.isAmbiguous ||
+      editPlan.targetResolution.requiresClarification;
+    const unsupportedSteps = editPlan.steps.filter((step) =>
+      ambiguousTarget || contractErrors.has(step.id));
     if (editPlan.steps.length === 0 || editPlan.steps.length > 10 || unsupportedSteps.length > 0) {
       const unsupportedIds = new Set(unsupportedSteps.map((step) => step.id));
-      const reason = editPlan.steps.length === 0
+      const reason = ambiguousTarget
+        ? "The edit plan target is ambiguous or requires clarification."
+        : !cms
+          ? `CMS "${options.cms}" has no registered operation contract.`
+          : editPlan.steps.length === 0
         ? "The edit plan contains no executable steps."
         : editPlan.steps.length > 10
           ? "Edit plans are limited to 10 workflow tasks per approved execution."
-          : "The plan contains an operation that is unsupported by the verified native Text Block workflow.";
+          : "The plan contains an operation that is unsupported by its CMS capability contract.";
       return {
         workflowId: null,
         status: "failed",
@@ -89,7 +110,9 @@ export class EditPlanExecutionService {
           action: step.action,
           target: formatTarget(step),
           status: unsupportedIds.has(step.id) ? "unsupported" : "skipped",
-          error: unsupportedIds.has(step.id) ? step.limitation ?? reason : reason,
+          error: unsupportedIds.has(step.id)
+            ? contractErrors.get(step.id) ?? step.limitation ?? reason
+            : reason,
         })),
         executionMetrics: {
           totalSteps: editPlan.steps.length,
@@ -107,7 +130,7 @@ export class EditPlanExecutionService {
       websiteId: options.websiteId,
     });
 
-    const workflowTasks = this.convertEditPlanToWorkflowTasks(editPlan);
+    const workflowTasks = this.convertEditPlanToWorkflowTasks(editPlan, contracts);
 
     const planInput = {
       cms: options.cms,
@@ -135,7 +158,8 @@ export class EditPlanExecutionService {
           action: step.action,
           target: formatTarget(step),
           status: "unsupported",
-          error: plannedWorkflow.tasks.find((task) => task.action === this.mapEditActionToWorkflowAction(step.action))?.limitation
+          error: plannedWorkflow.tasks.find((task) =>
+            task.action === contracts.get(step.id)?.workflowAction)?.limitation
             ?? "The workflow adapter does not support this operation.",
         })),
         executionMetrics: {
@@ -192,6 +216,7 @@ export class EditPlanExecutionService {
 
   private convertEditPlanToWorkflowTasks(
     editPlan: EditPlan,
+    contracts: ReadonlyMap<string, RegisteredWorkflowOperation | undefined>,
   ): Array<{
     action: string;
     page_id?: string;
@@ -214,7 +239,8 @@ export class EditPlanExecutionService {
     }> = [];
 
     for (const step of editPlan.steps) {
-      const workflowAction = this.mapEditActionToWorkflowAction(step.action);
+      const workflowAction = contracts.get(step.id)?.workflowAction;
+      if (!workflowAction) continue;
       const task = this.convertStepToTask(step, workflowAction);
       if (task) {
         tasks.push(task);
@@ -222,15 +248,6 @@ export class EditPlanExecutionService {
     }
 
     return tasks;
-  }
-
-  private mapEditActionToWorkflowAction(editAction: string): string {
-    const actionMap: Record<string, string> = {
-      "create_section": "add_text_section",
-      "edit_text": "edit_text_block",
-      "add_block": "add_block",
-    };
-    return actionMap[editAction] || editAction;
   }
 
   private convertStepToTask(
@@ -415,4 +432,46 @@ export class EditPlanExecutionService {
 
 function formatTarget(step: EditPlanStep): string {
   return `${step.target.pageId}${step.target.sectionId ? `:${step.target.sectionId}` : ""}${step.target.blockId ? `:${step.target.blockId}` : ""}`;
+}
+
+function editPlanStepContractError(
+  step: EditPlanStep,
+  contract: RegisteredWorkflowOperation | undefined,
+): string | null {
+  if (!contract) {
+    return `No operation contract is declared for edit-plan action "${step.action}".`;
+  }
+  if (
+    !contract.executable ||
+    (contract.status !== "IMPLEMENTED_AND_TESTED" &&
+      contract.status !== "IMPLEMENTED_BUT_UNVERIFIED") ||
+    !contract.workflowAction
+  ) {
+    return contract.limitations[0] ??
+      `Edit-plan action "${step.action}" is not executable for this CMS.`;
+  }
+  if (!step.supported) {
+    return step.limitation ?? `Edit-plan action "${step.action}" is marked unsupported.`;
+  }
+  const declaredScopes = [...contract.approvalScopes].sort();
+  const plannedScopes = [...step.requiredScopes].sort();
+  if (
+    declaredScopes.length !== plannedScopes.length ||
+    declaredScopes.some((scope, index) => scope !== plannedScopes[index])
+  ) {
+    return "The plan's approval scopes do not match the CMS capability contract.";
+  }
+  const missing = contract.requiredInputs.filter((input) => {
+    if (input === "page_id") return !step.target.pageId.trim();
+    if (input === "section_id") return !step.target.sectionId?.trim();
+    if (input === "block_id") return !step.target.blockId?.trim();
+    if (input === "text") {
+      return typeof step.payload.text !== "string" ||
+        step.payload.text.trim().length === 0;
+    }
+    return true;
+  });
+  return missing.length > 0
+    ? `The edit-plan step is missing required input(s): ${missing.join(", ")}.`
+    : null;
 }

@@ -24,6 +24,7 @@ import {
   planWebsiteWorkflowInputSchema,
   type ClientBrief,
   type DesignSpecification,
+  type PlannedTaskInput,
   type WorkflowAction,
   type WorkflowAdapter,
   type WorkflowCapability,
@@ -134,10 +135,13 @@ export class WebsiteWorkflowService {
     const tasks: WorkflowTask[] = [];
     for (const task of input.tasks) {
       const capability = capabilities.get(task.action);
-      const validationLimitation = capability?.supported && adapter.validateTask
+      const missingInput = capability?.supported
+        ? missingRequiredInput(capability.requiredInputs, task)
+        : null;
+      const validationLimitation = capability?.supported && !missingInput && adapter.validateTask
         ? await adapter.validateTask(task.action, input.website_id, task)
         : null;
-      if (!capability?.supported || validationLimitation) {
+      if (!capability?.supported || missingInput || validationLimitation) {
         tasks.push({
           id: this.createId(),
           action: task.action,
@@ -151,7 +155,8 @@ export class WebsiteWorkflowService {
           retrySafe: false,
           attempts: 0,
           args: task,
-          error: validationLimitation ??
+          error: missingInput ??
+            validationLimitation ??
             capability?.limitation ??
             "No verified CMS capability or executable MCP tool is registered for this operation.",
         });
@@ -169,10 +174,12 @@ export class WebsiteWorkflowService {
         status: "pending",
         readOnly: capability.readOnly,
         approvalRequired: capability.approvalRequired,
+        approvalScopes: capability.approvalScopes,
         approved: false,
         retrySafe: capability.retrySafe,
         attempts: 0,
         args: task,
+        verificationStrategy: capability.verificationStrategy,
         ...(baseline ? {
           baseline,
           expectedBaselineFingerprint: baseline.fingerprint,
@@ -368,6 +375,16 @@ export class WebsiteWorkflowService {
     workflow: WebsiteWorkflow,
     task: WorkflowTask,
   ): MutationProposalInput {
+    const capability = this.adapters.get(workflow.cms)?.getCapabilities()
+      .find((candidate) => candidate.action === task.action);
+    if (!capability?.supported || !capability.approvalRequired) {
+      throw new MutationApprovalError(
+        "unavailable",
+        `The declared capability for "${task.action}" is no longer executable and approvable.`,
+      );
+    }
+
+    let proposal: MutationProposalInput;
     if (task.action === "add_text_section") {
       const pageId = task.args.page_id;
       const text = task.args.text;
@@ -377,15 +394,14 @@ export class WebsiteWorkflowService {
           "The workflow task is missing the exact page or text required for approval.",
         );
       }
-      return textSectionMutationProposal({
+      proposal = textSectionMutationProposal({
         websiteId: workflow.website.id,
         pageId,
         text,
         backgroundColor: task.args.background_color,
         textColor: task.args.text_color,
       });
-    }
-    if (task.action === "add_text_block" || task.action === "edit_text_block") {
+    } else if (task.action === "add_text_block" || task.action === "edit_text_block") {
       const pageId = task.args.page_id;
       const sectionId = task.args.section_id;
       const text = task.args.text;
@@ -397,7 +413,7 @@ export class WebsiteWorkflowService {
           "The native Text Block task requires an exact page, section, text, and (for edit) block ID.",
         );
       }
-      return nativeTextBlockMutationProposal({
+      proposal = nativeTextBlockMutationProposal({
         websiteId: workflow.website.id,
         pageId,
         sectionId,
@@ -405,22 +421,38 @@ export class WebsiteWorkflowService {
         text,
         mode: task.action === "add_text_block" ? "create" : "edit",
       });
-    }
-    if (task.action === "create_page") {
-      const title = (task.args.text ?? task.args.page_id ?? "New Page").trim();
-      return {
-        provider: "squarespace",
+    } else if (task.action === "create_page") {
+      const title = task.args.text?.trim();
+      if (!title) {
+        throw new MutationApprovalError("invalid", "Page creation requires an explicit page title.");
+      }
+      proposal = {
+        provider: workflow.cms,
         websiteId: workflow.website.id,
         action: "page.create",
         targetResource: `website:${workflow.website.id}:page-list:main_navigation`,
         payload: { title, pageType: "page", group: "main_navigation" },
         permissionScopes: ["page.create"],
       };
+    } else {
+      throw new MutationApprovalError(
+        "unavailable",
+        `No exact approval proposal is implemented for workflow action "${task.action}".`,
+      );
     }
-    throw new MutationApprovalError(
-      "unavailable",
-      `No exact approval proposal is implemented for workflow action "${task.action}".`,
-    );
+
+    const declaredScopes = [...capability.approvalScopes].sort();
+    const proposalScopes = [...proposal.permissionScopes].sort();
+    if (
+      declaredScopes.length !== proposalScopes.length ||
+      declaredScopes.some((scope, index) => scope !== proposalScopes[index])
+    ) {
+      throw new MutationApprovalError(
+        "scope_mismatch",
+        `The approval proposal scopes for "${task.action}" do not match its capability contract.`,
+      );
+    }
+    return proposal;
   }
 
   async executeWorkflow(rawInput: unknown): Promise<{
@@ -675,23 +707,18 @@ export class WebsiteWorkflowService {
             : await executeTask();
           controller.checkpoint();
           if (
-            task.action === "add_text_section" ||
-            task.action === "add_text_block" ||
-            task.action === "edit_text_block" ||
-            task.action === "create_page"
+            task.verificationStrategy === "content_saved_and_reinspected" ||
+            task.verificationStrategy === "page_created_and_reinspected"
           ) {
-            const result = asRecord(task.result);
-            task.saveVerificationStatus = result?.saved === true &&
-              (result.verified === true || task.action === "create_page") &&
-              (task.action === "create_page" || result.published === false)
-              ? "verified"
-              : result?.saved === false
-                ? "failed"
-                : "not_verified";
-            if (adapter.captureBaseline && task.saveVerificationStatus !== "verified") {
+            task.saveVerificationStatus = verifyOperationResult(
+              task.verificationStrategy,
+              task.result,
+              task.args,
+            );
+            if (task.saveVerificationStatus !== "verified") {
               throw new SquarespaceBrowserError(
                 "SAVE_VERIFICATION_FAILED",
-                "The workflow operation did not return verified CMS Save evidence.",
+                `The "${task.action}" operation did not satisfy its declared ${task.verificationStrategy} verification strategy.`,
               );
             }
           }
@@ -1191,4 +1218,47 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : null;
+}
+
+function missingRequiredInput(
+  requiredInputs: readonly string[],
+  input: object,
+): string | null {
+  const values = input as Record<string, unknown>;
+  const missing = requiredInputs.filter((name) =>
+    typeof values[name] !== "string" ||
+    (values[name] as string).trim().length === 0);
+  return missing.length > 0
+    ? `The operation is missing required input(s): ${missing.join(", ")}.`
+    : null;
+}
+
+function verifyOperationResult(
+  strategy: "content_saved_and_reinspected" | "page_created_and_reinspected",
+  value: unknown,
+  args: PlannedTaskInput,
+): "verified" | "not_verified" | "failed" {
+  const result = asRecord(value);
+  if (!result) return "not_verified";
+  if (result.saved === false) return "failed";
+  if (result.saved !== true) return "not_verified";
+
+  if (strategy === "content_saved_and_reinspected") {
+    if (result.verified !== true || result.published !== false) {
+      return "not_verified";
+    }
+    return "verified";
+  }
+
+  const page = asRecord(result.page);
+  if (
+    result.success !== true ||
+    typeof page?.id !== "string" ||
+    !page.id ||
+    page.name !== args.text ||
+    result.published === true
+  ) {
+    return "not_verified";
+  }
+  return "verified";
 }

@@ -3,6 +3,7 @@ import test from "node:test";
 import type { WorkflowAction } from "./workflow-types.js";
 import { SquarespaceWorkflowAdapter } from "./squarespace-workflow.adapter.js";
 import { BrowserOperationLock } from "../browser/browser-operation-lock.js";
+import { capabilityRegistry } from "../capabilities/capability-registry.js";
 
 const website = {
   id: "site-123",
@@ -121,6 +122,30 @@ test("declares only verified Squarespace operations and reflects commerce availa
   }
   assert.equal(capabilities.get("manage_products")?.supported, false);
   assert.equal(capabilities.get("publish_site")?.supported, false);
+});
+
+test("adapter capability reporting mirrors the authoritative workflow operation contract", () => {
+  const { adapter } = createAdapter();
+  const reported = new Map(
+    adapter.getCapabilities().map((capability) => [capability.action, capability]),
+  );
+  const declared = capabilityRegistry.getWorkflowOperationsForCms("squarespace")
+    .filter((operation) => operation.workflowAction !== undefined);
+
+  for (const operation of declared) {
+    const capability = reported.get(operation.workflowAction!);
+    assert.ok(capability, `Missing adapter capability for ${operation.workflowAction}`);
+    const configurationMissing = operation.configurationRequirements.length > 0;
+    assert.equal(
+      capability.status,
+      configurationMissing ? "REQUIRES_CONFIGURATION" : operation.status,
+    );
+    assert.equal(capability.supported, operation.executable && !configurationMissing);
+    assert.equal(capability.toolName, operation.toolName);
+    assert.deepEqual(capability.requiredInputs, operation.requiredInputs);
+    assert.deepEqual(capability.approvalScopes, operation.approvalScopes);
+    assert.equal(capability.verificationStrategy, operation.verificationStrategy);
+  }
 });
 
 test("dispatches approved add_text_section only through the guarded content service", async () => {

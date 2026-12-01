@@ -13,6 +13,7 @@ import type {
   SemanticBlock,
   WebsiteUnderstanding,
 } from "./semantic-types.js";
+import { isSquarespaceNativeTextBlock } from "../browser/squarespace-content-targets.js";
 
 const PAGE_PURPOSE_KEYWORDS: Record<PagePurpose, string[]> = {
   homepage: ["home", "welcome", "landing", "index"],
@@ -143,8 +144,10 @@ function classifyBlockPurpose(block: WebsiteMapBlock, sectionPurpose: SectionPur
   if (sectionPurpose === "contact_form" && result.label === "form_field") contextEvidence.push("form_context");
   if (sectionPurpose === "testimonials" && result.label === "testimonial_quote") contextEvidence.push("testimonial_context");
 
-  const isEditable = !["code", "embed", "script"].some((t) => block.definitionName?.toLowerCase().includes(t));
-  const editableReason = isEditable ? undefined : "Block type not editable (code/embed/script)";
+  const isEditable = isSquarespaceNativeTextBlock(block);
+  const editableReason = isEditable
+    ? undefined
+    : "Only identified native Text Blocks are editable by the current Squarespace adapter.";
 
   return {
     purpose: result.label as BlockPurpose,

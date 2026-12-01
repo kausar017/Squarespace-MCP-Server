@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { SquarespaceBrowserError } from "../browser/browser-errors.js";
 import { BrowserOperationLock } from "../browser/browser-operation-lock.js";
+import { isSquarespaceNativeTextBlock } from "../browser/squarespace-content-targets.js";
 import type { BrowserProvider } from "../browser/browser-provider.js";
 import type { PageBackupService } from "../backups/page-backup.service.js";
 import type { SquarespaceCommerceService } from "../commerce/squarespace-commerce.service.js";
@@ -8,6 +9,8 @@ import type { SquarespaceContentService } from "../browser/squarespace-content.s
 import type { SquarespaceDesignService } from "../browser/squarespace-design.service.js";
 import type { SquarespaceNavigationSeoSettingsService } from "../browser/squarespace-navigation-seo-settings.service.js";
 import type { SquarespacePagesService } from "../browser/squarespace-pages.service.js";
+import { capabilityRegistry } from "../capabilities/capability-registry.js";
+import { WORKFLOW_ACTIONS } from "./workflow-types.js";
 import type {
   PlannedTaskInput,
   WorkflowAction,
@@ -26,155 +29,7 @@ type WorkflowServices = {
   commerce: SquarespaceCommerceService;
 };
 
-const ACTIONS: WorkflowAction[] = [
-  "inspect_pages",
-  "inspect_page",
-  "inspect_page_sections",
-  "inspect_responsive",
-  "inspect_page_seo",
-  "inspect_design",
-  "backup_page",
-  "inspect_products",
-  "inspect_product",
-  "inspect_inventory",
-  "inspect_orders",
-  "inspect_discounts",
-  "add_text_section",
-  "add_text_block",
-  "edit_text_block",
-  "create_page",
-  "edit_content_block",
-  "manage_navigation",
-  "set_site_design",
-  "configure_custom_code",
-  "publish_site",
-  "manage_orders",
-  "manage_products",
-  "manage_inventory",
-  "manage_discounts",
-  "create_section",
-  "edit_text",
-  "edit_button",
-  "style_section",
-  "add_block",
-  "delete_block",
-  "move_block",
-];
-
-const IMPLEMENTED_TOOLS: Partial<Record<WorkflowAction, {
-  toolName: string;
-  readOnly: boolean;
-  approvalRequired: boolean;
-  retrySafe: boolean;
-}>> = {
-  inspect_pages: {
-    toolName: "list_pages",
-    readOnly: true,
-    approvalRequired: false,
-    retrySafe: true,
-  },
-  inspect_page: {
-    toolName: "get_page_details",
-    readOnly: true,
-    approvalRequired: false,
-    retrySafe: true,
-  },
-  inspect_page_sections: {
-    toolName: "inspect_page_sections",
-    readOnly: true,
-    approvalRequired: false,
-    retrySafe: true,
-  },
-  inspect_responsive: {
-    toolName: "inspect_mobile_responsive",
-    readOnly: true,
-    approvalRequired: false,
-    retrySafe: true,
-  },
-  inspect_page_seo: {
-    toolName: "inspect_page_seo",
-    readOnly: true,
-    approvalRequired: false,
-    retrySafe: true,
-  },
-  inspect_design: {
-    toolName: "inspect_color_themes",
-    readOnly: true,
-    approvalRequired: false,
-    retrySafe: true,
-  },
-  backup_page: {
-    toolName: "create_page_snapshot",
-    readOnly: true,
-    approvalRequired: false,
-    retrySafe: false,
-  },
-  add_text_section: {
-    toolName: "add_text_section",
-    readOnly: false,
-    approvalRequired: true,
-    retrySafe: false,
-  },
-  add_text_block: {
-    toolName: "add_text_block",
-    readOnly: false,
-    approvalRequired: true,
-    retrySafe: false,
-  },
-  edit_text_block: {
-    toolName: "edit_text_block",
-    readOnly: false,
-    approvalRequired: true,
-    retrySafe: false,
-  },
-  create_page: {
-    toolName: "create_page",
-    readOnly: false,
-    approvalRequired: true,
-    retrySafe: false,
-  },
-  edit_text: {
-    toolName: "edit_text_block",
-    readOnly: false,
-    approvalRequired: true,
-    retrySafe: false,
-  },
-  add_block: {
-    toolName: "add_text_block",
-    readOnly: false,
-    approvalRequired: true,
-    retrySafe: false,
-  },
-};
-
-const COMMERCE_TOOLS: Partial<Record<WorkflowAction, string>> = {
-  inspect_products: "list_products",
-  inspect_product: "get_product_details",
-  inspect_inventory: "list_inventory",
-  inspect_orders: "list_orders",
-  inspect_discounts: "list_discounts",
-};
-
-const BROWSER_ACTIONS = new Set<WorkflowAction>([
-  "inspect_pages",
-  "inspect_page",
-  "inspect_page_sections",
-  "inspect_responsive",
-  "inspect_page_seo",
-  "inspect_design",
-  "backup_page",
-  "add_text_section",
-  "add_text_block",
-  "edit_text_block",
-  "create_page",
-  "create_section",
-  "edit_text",
-  "edit_button",
-  "style_section",
-  "add_block",
-  "delete_block",
-  "move_block",
-]);
+const ACTIONS: WorkflowAction[] = [...WORKFLOW_ACTIONS];
 
 export class SquarespaceWorkflowAdapter implements WorkflowAdapter {
   readonly cms = "squarespace";
@@ -192,39 +47,67 @@ export class SquarespaceWorkflowAdapter implements WorkflowAdapter {
       ]),
     );
     return ACTIONS.map((action) => {
-      const implementation = IMPLEMENTED_TOOLS[action];
-      if (implementation) {
+      const contract = capabilityRegistry.getWorkflowOperation(
+        "squarespace",
+        action,
+        "workflowAction",
+      );
+      if (!contract) {
         return {
           action,
-          supported: true,
-          ...implementation,
-          limitation: null,
-        };
-      }
-      const commerceTool = COMMERCE_TOOLS[action];
-      if (commerceTool) {
-        const operation = commerceOperationForAction(action);
-        const available = commerceAvailability.get(operation) === true;
-        return {
-          action,
-          supported: available,
-          toolName: commerceTool,
-          readOnly: true,
+          supported: false,
+          status: "UNKNOWN_NEEDS_INVESTIGATION",
+          executable: false,
+          targetType: "website",
+          requiredInputs: [],
+          mechanism: "unknown",
+          toolName: null,
+          readOnly: false,
           approvalRequired: false,
-          retrySafe: true,
-          limitation: available
-            ? null
-            : "The Commerce API operation is not currently configured and exposed by this adapter.",
+          approvalScopes: [],
+          retrySafe: false,
+          verificationStrategy: "none",
+          recoveryStrategy: "none",
+          liveVerification: "not_applicable",
+          configurationRequirements: [],
+          limitation: `No capability contract is declared for workflow action "${action}".`,
         };
       }
+
+      const commerceOperation = contract.configurationRequirements.length > 0
+        ? commerceOperationForAction(action)
+        : null;
+      const configurationAvailable = commerceOperation === null ||
+        commerceAvailability.get(commerceOperation) === true;
+      const status = configurationAvailable
+        ? contract.status
+        : "REQUIRES_CONFIGURATION";
+      const supported = contract.executable &&
+        (status === "IMPLEMENTED_AND_TESTED" || status === "IMPLEMENTED_BUT_UNVERIFIED");
+      const limitation = !configurationAvailable
+        ? `Additional configuration required: ${contract.configurationRequirements.join(", ")}.`
+        : contract.limitations[0] ??
+          (contract.liveVerification === "not_live_verified"
+            ? "Implemented and fixture-tested; live CMS behavior has not been verified."
+            : null);
       return {
         action,
-        supported: false,
-        toolName: null,
-        readOnly: false,
-        approvalRequired: false,
-        retrySafe: false,
-        limitation: "No verified Squarespace workflow adapter operation is registered for this action.",
+        supported,
+        status,
+        executable: supported,
+        targetType: contract.targetType,
+        requiredInputs: contract.requiredInputs,
+        mechanism: contract.mechanism,
+        toolName: contract.toolName,
+        readOnly: contract.readOnly,
+        approvalRequired: contract.approvalRequired,
+        approvalScopes: contract.approvalScopes,
+        retrySafe: contract.retrySafe,
+        verificationStrategy: contract.verificationStrategy,
+        recoveryStrategy: contract.recoveryStrategy,
+        liveVerification: contract.liveVerification,
+        configurationRequirements: contract.configurationRequirements,
+        limitation,
       };
     });
   }
@@ -237,13 +120,6 @@ export class SquarespaceWorkflowAdapter implements WorkflowAdapter {
     const sectionActions = new Set<WorkflowAction>([
       "add_text_block",
       "edit_text_block",
-      "create_section",
-      "edit_text",
-      "edit_button",
-      "style_section",
-      "add_block",
-      "delete_block",
-      "move_block",
     ]);
     if (sectionActions.has(action)) {
       const pageId = required(args.page_id, action);
@@ -264,14 +140,7 @@ export class SquarespaceWorkflowAdapter implements WorkflowAdapter {
         );
       }
       const section = matchingSections[0]!;
-      const blockActions = new Set<WorkflowAction>([
-        "edit_text_block",
-        "edit_text",
-        "edit_button",
-        "delete_block",
-        "move_block",
-      ]);
-      if (blockActions.has(action)) {
+      if (action === "edit_text_block") {
         const matches = section.blocks.filter((block) => block.id === args.block_id);
         if (matches.length !== 1) {
           throw new SquarespaceBrowserError(
@@ -279,7 +148,7 @@ export class SquarespaceWorkflowAdapter implements WorkflowAdapter {
             "The supplied block ID does not identify exactly one block in the selected section.",
           );
         }
-        if (!isTextBlock(matches[0]!)) {
+        if (!isSquarespaceNativeTextBlock(matches[0]!)) {
           throw new SquarespaceBrowserError(
             "BLOCK_EDITOR_NOT_AVAILABLE",
             "Only an identified native Text Block can be edited by this workflow.",
@@ -326,7 +195,7 @@ export class SquarespaceWorkflowAdapter implements WorkflowAdapter {
         }))),
       };
     }
-    if (action === "add_text_block" || action === "edit_text_block" || action === "create_section" || action === "edit_text" || action === "edit_button" || action === "style_section" || action === "add_block" || action === "delete_block" || action === "move_block") {
+    if (action === "add_text_block" || action === "edit_text_block") {
       const pageId = required(args.page_id, action);
       const sectionId = required(args.section_id, action);
       const inspection = await this.services.pages.inspectPageSections(websiteId, pageId);
@@ -422,9 +291,18 @@ export class SquarespaceWorkflowAdapter implements WorkflowAdapter {
     args: PlannedTaskInput,
     execution?: WorkflowExecutionContext,
   ): Promise<unknown> {
+    const capability = this.getCapabilities().find((candidate) =>
+      candidate.action === action);
+    if (!capability?.supported) {
+      throw new SquarespaceBrowserError(
+        "WORKFLOW_CMS_UNAVAILABLE",
+        capability?.limitation ??
+          `Squarespace workflow action "${action}" is not declared as executable.`,
+      );
+    }
     const operation = () => this.executeTask(action, websiteId, args, execution);
     if (!execution) return operation();
-    if (!BROWSER_ACTIONS.has(action)) {
+    if (capability.mechanism !== "browser_ui" && capability.mechanism !== "hybrid") {
       return operation();
     }
     return this.browserOperationLock.runExclusive(operation, {
@@ -479,7 +357,7 @@ export class SquarespaceWorkflowAdapter implements WorkflowAdapter {
           execution?.browser,
         );
       case "create_page": {
-        const title = (args.text ?? args.page_id ?? "New Page").trim();
+        const title = required(args.text, action).trim();
         return this.services.pages.createPage(
           website.id,
           title,
@@ -512,78 +390,6 @@ export class SquarespaceWorkflowAdapter implements WorkflowAdapter {
           mode: action === "add_text_block" ? "create" : "edit",
           text: required(args.text, action),
         }, execution?.browser, execution?.taskAuthorization);
-      case "create_section":
-        if (!args.text) {
-          throw new SquarespaceBrowserError(
-            "WORKFLOW_EXECUTION_FAILED",
-            "The create_section task requires text.",
-          );
-        }
-        return this.services.content.addTextSection({
-          website_id: website.id,
-          page_id: required(pageId, action),
-          text: args.text,
-          background_color: args.background_color ?? "#FFFFFF",
-          text_color: args.text_color ?? "#000000",
-          confirm_potentially_live_save: args.confirm_potentially_live_save,
-        }, execution?.browser, execution?.taskAuthorization);
-      case "edit_text":
-        return this.services.content.mutateNativeTextBlock({
-          website_id: website.id,
-          page_id: required(pageId, action),
-          section_id: required(args.section_id, action),
-          block_id: required(args.block_id, action),
-          mode: "edit",
-          text: required(args.text, action),
-        }, execution?.browser, execution?.taskAuthorization);
-      case "edit_button":
-        return this.services.content.mutateNativeTextBlock({
-          website_id: website.id,
-          page_id: required(pageId, action),
-          section_id: required(args.section_id, action),
-          block_id: required(args.block_id, action),
-          mode: "edit",
-          text: required(args.text, action),
-        }, execution?.browser, execution?.taskAuthorization);
-      case "style_section":
-        if (!args.text) {
-          throw new SquarespaceBrowserError(
-            "WORKFLOW_EXECUTION_FAILED",
-            "The style_section task requires text.",
-          );
-        }
-        return this.services.content.addTextSection({
-          website_id: website.id,
-          page_id: required(pageId, action),
-          text: args.text,
-          background_color: args.background_color ?? "#FFFFFF",
-          text_color: args.text_color ?? "#000000",
-          confirm_potentially_live_save: args.confirm_potentially_live_save,
-        }, execution?.browser, execution?.taskAuthorization);
-      case "add_block":
-        return this.services.content.mutateNativeTextBlock({
-          website_id: website.id,
-          page_id: required(pageId, action),
-          section_id: required(args.section_id, action),
-          mode: "create",
-          text: required(args.text, action),
-        }, execution?.browser, execution?.taskAuthorization);
-      case "delete_block":
-        return this.services.content.mutateNativeTextBlock({
-          website_id: website.id,
-          page_id: required(pageId, action),
-          section_id: required(args.section_id, action),
-          block_id: required(args.block_id, action),
-          mode: "delete",
-        }, execution?.browser, execution?.taskAuthorization);
-      case "move_block":
-        return this.services.content.mutateNativeTextBlock({
-          website_id: website.id,
-          page_id: required(pageId, action),
-          section_id: required(args.section_id, action),
-          block_id: required(args.block_id, action),
-          mode: "move",
-        }, execution?.browser, execution?.taskAuthorization);
       default:
         throw new SquarespaceBrowserError(
           "WORKFLOW_CMS_UNAVAILABLE",
@@ -603,10 +409,6 @@ function required(value: string | undefined, action: WorkflowAction): string {
 
 function hashBaseline(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
-}
-
-function isTextBlock(block: { type: string | null; definitionName?: string | null }): boolean {
-  return /(?:^|[.\s_-])text(?:$|[.\s_-])/i.test(`${block.type ?? ""} ${block.definitionName ?? ""}`);
 }
 
 function commerceOperationForAction(action: WorkflowAction):
